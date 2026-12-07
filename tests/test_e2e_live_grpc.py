@@ -8,8 +8,8 @@ Spawns:
 Verifies end-to-end:
   - Phase 1: Real Slowloris TCP sockets hit Client 1 (:19001) -> Model-Based OOD flags & quarantines (Strict HITL)
   - Phase 2: SOC Analyst invokes POST /api/soc/triage (Branch B: create 'SlowHTTP_Flood' 4->5) ->
-             triggers 3-round Multi-Round FedAvg+FedRS Flower gRPC Session (v1 -> v4)!
-  - Phase 3: Late-joiner sync endpoint GET /api/model/sync returns v4 + 5-class schema + prototypes.
+             triggers 3-round Multi-Round FedAvg+FedRS Flower gRPC Session (1 session = +1 version: v1 -> v2)!
+  - Phase 3: Late-joiner sync endpoint GET /api/model/sync returns v2 + 5-class schema + prototypes.
   - Phase 4: Real Slowloris TCP sockets hit UNSEEN Client 2 (:19002, 0 local samples) ->
              Client 2 classifies as 'SlowHTTP_Flood' (In-Distribution), runs Local XAI (0 B live raw upload),
              streams anonymized Subgraph to Cloud SOC, and explicit Offline XAI Benchmark passes.
@@ -142,11 +142,11 @@ def run_e2e_verification() -> None:
         assert triage_data["target_class_id"] == 4
         assert triage_data["schema"]["num_classes"] == 5
 
-        # Wait for all 3 rounds of the FL session to finish (v1 -> v4)
+        # Wait for all 3 rounds of the FL session to finish and publish ONCE (v1 -> v2)
         deadline = time.time() + 60.0
         while time.time() < deadline:
             s2 = requests.get("http://127.0.0.1:18002/api/state", timeout=2.0).json()
-            if s2["status"]["model_version"] >= 4:
+            if s2["status"]["model_version"] >= 2:
                 break
             time.sleep(1.0)
 
@@ -158,14 +158,16 @@ def run_e2e_verification() -> None:
             f"C1=v{s1['status']['model_version']} | C2=v{s2['status']['model_version']} "
             f"(C2 local confirmed={s2['status']['confirmed_new_samples_total']})"
         )
-        assert srv["fl"]["model_version"] >= 4
-        assert s1["status"]["model_version"] >= 4
-        assert s2["status"]["model_version"] >= 4
+        assert srv["fl"]["model_version"] == 2
+        assert s1["status"]["model_version"] == 2
+        assert s2["status"]["model_version"] == 2
         assert s2["status"]["confirmed_new_samples_total"] == 0
+        published_flags = [r.get("is_published") for r in srv["fl"]["round_history"]]
+        assert published_flags == [False, False, True], f"Expected staging R1-R2 + publish R3, got {published_flags}"
 
-        # Verify late-joiner sync endpoint returns full 5-class v4 bundle
+        # Verify late-joiner sync endpoint returns full 5-class v2 bundle
         sync_bundle = requests.get("http://127.0.0.1:18000/api/model/sync", timeout=5.0).json()
-        assert sync_bundle["model_version"] >= 4
+        assert sync_bundle["model_version"] == 2
         assert sync_bundle["num_classes"] == 5
         assert len(sync_bundle["prototypes"]) >= 4
 

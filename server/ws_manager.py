@@ -42,6 +42,17 @@ class ConnectionManager:
                 cid = payload.get("client_id")
                 if cid:
                     self.client_states[cid] = payload
+            elif evt_type == "pending_ood_pruned":
+                cid = payload.get("client_id")
+                if cid and cid in self.client_states:
+                    self.client_states[cid]["pending_ood_count"] = int(
+                        payload.get("remaining_pending_ood_count", 0)
+                    )
+                pruned_ids = set(payload.get("pruned_event_ids") or [])
+                if pruned_ids:
+                    self.recent_alerts = [
+                        a for a in self.recent_alerts if a.get("event_id") not in pruned_ids
+                    ]
             elif evt_type in ("xai_alert", "inference_event"):
                 self.recent_alerts.insert(0, payload)
                 if len(self.recent_alerts) > 50:

@@ -279,7 +279,7 @@ function updateStatusUI(st) {
       bufHint.textContent = `Đang có ${st.pending_ood_count} mẫu OOD chờ bấm duyệt ở mục 1 bên dưới`;
       bufHint.style.color = "#fbbf24";
     } else {
-      bufHint.textContent = "Đủ 5 mẫu đã duyệt sẽ tự chạy 3 vòng FL";
+      bufHint.textContent = "Đủ 5 mẫu đã duyệt sẽ tự chạy 1 phiên FL (3 vòng → +1 version)";
       bufHint.style.color = "var(--muted)";
     }
   }
@@ -483,6 +483,12 @@ function connectWS() {
       handleInferenceEvent(msg);
     } else if (msg.event_type === "hitl_confirmed") {
       prependLog("fl-log-box", msg.message, "#fcd34d");
+      fetchState();
+    } else if (msg.event_type === "pending_ood_pruned") {
+      const rem = msg.remaining_pending_ood_count || 0;
+      document.getElementById("kpi-pending-ood").textContent = rem;
+      document.getElementById("triage-pending-badge").textContent = `${rem} mẫu chờ duyệt`;
+      prependLog("fl-log-box", msg.message, "#4ade80");
       fetchState();
     } else if (msg.event_type === "fl_local_epoch") {
       if (msg.round_in_session === 1 && msg.epoch === 1) lossPoints = [];

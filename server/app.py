@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -58,16 +59,32 @@ _min_clients = int(os.getenv("FL_MIN_CLIENTS", "2"))
 _num_rounds = int(os.getenv("FL_MAX_ROUNDS", "200"))
 _start_flower = os.getenv("START_FLOWER_SERVER", "1") == "1"
 
+def _bridge_session_abort_to_edges(session_id: int | None, reason: str) -> None:
+    if _main_loop is not None and _main_loop.is_running():
+        asyncio.run_coroutine_threadsafe(
+            ws_manager.broadcast_command_to_all_edges(
+                {
+                    "action": "fl_session_aborted",
+                    "session_id": session_id,
+                    "reason": reason,
+                }
+            ),
+            _main_loop,
+        )
+
+
 strategy = DynamicFedAvgStrategy(
     control_gate=control_gate,
     min_clients=_min_clients,
     on_global_weights_updated=cloud_xai_service.update_weights,
+    on_session_aborted=_bridge_session_abort_to_edges,
 )
 
 _flower_thread: threading.Thread | None = None
 _grpc_server: Any = None
 _main_loop: asyncio.AbstractEventLoop | None = None
 _periodic_task: asyncio.Task | None = None
+_last_sync_hint_ts: dict[str, float] = {}
 
 
 def _bridge_fl_event_to_ws(payload: dict[str, Any]) -> None:
@@ -103,6 +120,7 @@ def _run_flower_server() -> None:
     except Exception as exc:
         logger.exception("Flower gRPC Server stopped with error: %s", exc)
     finally:
+        strategy.abort_active_session("flower_grpc_server_stopped")
         if _grpc_server is not None:
             try:
                 _grpc_server.stop(grace=1)
@@ -117,9 +135,8 @@ async def _periodic_fl_scheduler() -> None:
         interval = control_gate.periodic_fl_interval_sec
         if interval <= 0 or control_gate.is_busy():
             continue
-        import time
-
-        if control_gate.last_trigger_ts > 0 and (time.time() - control_gate.last_trigger_ts) < interval:
+        last_ts = max(control_gate.last_trigger_ts, control_gate.last_session_completed_ts)
+        if last_ts > 0 and (time.time() - last_ts) < interval:
             continue
         states = ws_manager.client_states.values()
         has_untrained = any(int(st.get("untrained_new_samples", 0)) > 0 for st in states)
@@ -478,6 +495,25 @@ async def edge_websocket(ws: WebSocket, client_id: str):
         while True:
             data = await ws.receive_json()
             await ws_manager.record_and_broadcast_edge_event(data)
+            # Fallback version reconciliation via heartbeat: if a client missed EvaluateIns at R3/3,
+            # detect version/schema lag whenever no FL session is in progress and prompt immediate sync.
+            if data.get("event_type") == "client_status" and not control_gate.is_busy():
+                client_ver = int(data.get("model_version", 1))
+                client_schema = int(data.get("schema_version", 1))
+                srv_ver = control_gate.model_version
+                srv_schema = schema_registry.schema_version
+                if client_ver < srv_ver or client_schema < srv_schema:
+                    now = time.time()
+                    if (now - _last_sync_hint_ts.get(client_id, 0.0)) >= 4.0:
+                        _last_sync_hint_ts[client_id] = now
+                        await ws_manager.send_command_to_edge(
+                            client_id,
+                            {
+                                "action": "sync_required",
+                                "server_model_version": srv_ver,
+                                "server_schema_version": srv_schema,
+                            },
+                        )
     except WebSocketDisconnect:
         await ws_manager.disconnect_edge(client_id)
         logger.info("Edge client disconnected: %s", client_id)

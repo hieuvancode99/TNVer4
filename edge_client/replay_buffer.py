@@ -1,4 +1,17 @@
-"""Thread-safe Generalized Experience Replay Buffer supporting BOTH 4-Class Drift & Dynamic FCIL."""
+"""Thread-safe Generalized Experience Replay Buffer supporting BOTH 4-Class Drift & Dynamic FCIL.
+
+Safety guarantees:
+1. Sample-ID Frozen Session Snapshots:
+   - Each confirmed graph gets a monotonic `sample_id` and `trained: bool`.
+   - At FL Session Round 1, `freeze_session_snapshot(session_id)` captures an immutable view of
+     unique confirmed graphs + the exact `frozen_sample_ids` of untrained samples.
+   - Mid-session arrivals get fresh `sample_id`s outside `frozen_sample_ids` and stay `trained=False`.
+   - Only `commit_session_snapshot(session_id)` (called after R3/3 hot-reload succeeds) marks
+     `frozen_sample_ids` as `trained=True`; `rollback_session_snapshot` preserves them untrained.
+2. Bounded Balanced Training Quota (default 18 samples/confirmed class) vs Original Prototypes:
+   - Cyclic oversampling up to `confirmed_cap_per_class` applies STRICTLY inside `build_training_batch`.
+   - `get_prototype_buckets` ALWAYS returns unique, un-duplicated original graphs for OOD statistics.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +19,35 @@ import copy
 import random
 import threading
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
 from torch_geometric.data import Data
+
+from shared.config import REPLAY_CONFIRMED_CAP_PER_CLASS
+
+
+@dataclass
+class ConfirmedGraphRecord:
+    """Single unique SOC-confirmed graph tracked by monotonic ID and trained status."""
+
+    sample_id: int
+    class_id: int
+    class_name: str
+    tag: str
+    graph: Data
+    trained: bool = False
+
+
+@dataclass
+class SessionSnapshot:
+    """Immutable per-session training & prototype snapshot frozen at Round 1."""
+
+    session_id: int
+    frozen_sample_ids: set[int] = field(default_factory=set)
+    confirmed_buckets: dict[tuple[int, str], list[Data]] = field(default_factory=dict)
+    untrained_count: int = 0
 
 
 class ExperienceReplayBuffer:
@@ -43,11 +81,12 @@ class ExperienceReplayBuffer:
 
         # Strictly local SOC-confirmed new/variant buffers keyed by (class_id, tag)
         # Never uploaded raw to server or peers!
-        self._confirmed_by_key: dict[tuple[int, str], list[Data]] = defaultdict(list)
+        self._confirmed_by_key: dict[tuple[int, str], list[ConfirmedGraphRecord]] = defaultdict(list)
+        self._next_sample_id: int = 1
         self._total_confirmed_seen: int = 0
-        self._untrained_new_count: int = 0
         self._last_confirmed_class_id: int | None = None
         self._last_confirmed_class_name: str | None = None
+        self._active_snapshot: SessionSnapshot | None = None
 
     def add_confirmed_graph(
         self,
@@ -56,20 +95,49 @@ class ExperienceReplayBuffer:
         class_name: str,
         tag: str | None = None,
     ) -> int:
-        """Clone and store a SOC-confirmed graph locally (Branch A existing variant OR Branch B new class)."""
+        """Clone and store a SOC-confirmed graph locally with a unique sample_id (trained=False)."""
         bucket_tag = tag or f"confirmed:{class_name}"
         g_copy = copy.deepcopy(graph)
         g_copy.y = torch.tensor([int(class_id)], dtype=torch.long)
         g_copy.cat_name = class_name
 
         with self._lock:
+            sid = self._next_sample_id
+            self._next_sample_id += 1
+            rec = ConfirmedGraphRecord(
+                sample_id=sid,
+                class_id=int(class_id),
+                class_name=class_name,
+                tag=bucket_tag,
+                graph=g_copy,
+                trained=False,
+            )
             key = (int(class_id), bucket_tag)
             bucket = self._confirmed_by_key[key]
-            bucket.append(g_copy)
+            bucket.append(rec)
+
+            # Evict oldest trained record outside active snapshot first if over reservoir cap
             if len(bucket) > self.max_per_bucket:
-                self._confirmed_by_key[key] = bucket[-self.max_per_bucket :]
+                pinned = (
+                    self._active_snapshot.frozen_sample_ids
+                    if self._active_snapshot is not None
+                    else set()
+                )
+                evict_idx: int | None = None
+                for idx, item in enumerate(bucket):
+                    if item.trained and item.sample_id not in pinned:
+                        evict_idx = idx
+                        break
+                if evict_idx is None:
+                    for idx, item in enumerate(bucket):
+                        if item.sample_id not in pinned:
+                            evict_idx = idx
+                            break
+                if evict_idx is None:
+                    evict_idx = 0
+                bucket.pop(evict_idx)
+
             self._total_confirmed_seen += 1
-            self._untrained_new_count += 1
             self._last_confirmed_class_id = int(class_id)
             self._last_confirmed_class_name = class_name
             return self.get_total_confirmed_buffered()
@@ -78,18 +146,87 @@ class ExperienceReplayBuffer:
         with self._lock:
             return sum(len(v) for v in self._confirmed_by_key.values())
 
-    def mark_new_trained(self) -> None:
+    def get_untrained_count(self) -> int:
         with self._lock:
-            self._untrained_new_count = 0
+            return sum(
+                1
+                for recs in self._confirmed_by_key.values()
+                for r in recs
+                if not r.trained
+            )
+
+    def freeze_session_snapshot(self, session_id: int) -> SessionSnapshot:
+        """Freeze unique original confirmed buckets + untrained sample IDs for an FL session."""
+        with self._lock:
+            if self._active_snapshot is not None and self._active_snapshot.session_id == session_id:
+                return self._active_snapshot
+
+            frozen_ids: set[int] = set()
+            frozen_buckets: dict[tuple[int, str], list[Data]] = {}
+            for key, recs in self._confirmed_by_key.items():
+                if not recs:
+                    continue
+                frozen_buckets[key] = [copy.deepcopy(r.graph) for r in recs]
+                for r in recs:
+                    if not r.trained:
+                        frozen_ids.add(r.sample_id)
+
+            self._active_snapshot = SessionSnapshot(
+                session_id=session_id,
+                frozen_sample_ids=frozen_ids,
+                confirmed_buckets=frozen_buckets,
+                untrained_count=len(frozen_ids),
+            )
+            return self._active_snapshot
+
+    def commit_session_snapshot(self, session_id: int | None = None) -> int:
+        """Mark ONLY sample IDs belonging to the frozen snapshot as trained after R3/3 succeeds."""
+        with self._lock:
+            snap = self._active_snapshot
+            if snap is None:
+                return 0
+            if session_id is not None and snap.session_id != session_id:
+                return 0
+            target_ids = snap.frozen_sample_ids
+            marked = 0
+            for recs in self._confirmed_by_key.values():
+                for r in recs:
+                    if r.sample_id in target_ids and not r.trained:
+                        r.trained = True
+                        marked += 1
+            self._active_snapshot = None
+            return marked
+
+    def rollback_session_snapshot(self, session_id: int | None = None) -> int:
+        """Release frozen snapshot on session failure/timeout, keeping all frozen samples untrained."""
+        with self._lock:
+            snap = self._active_snapshot
+            if snap is None:
+                return 0
+            if session_id is not None and snap.session_id != session_id:
+                return 0
+            preserved = len(snap.frozen_sample_ids)
+            self._active_snapshot = None
+            return preserved
+
+    def mark_new_trained(self) -> None:
+        """Commit active snapshot if present; otherwise mark all currently untrained records trained."""
+        with self._lock:
+            if self._active_snapshot is not None:
+                self.commit_session_snapshot()
+                return
+            for recs in self._confirmed_by_key.values():
+                for r in recs:
+                    r.trained = True
 
     def reset_confirmed(self) -> None:
         """Clear all locally confirmed new/variant samples while preserving base domain reservoir."""
         with self._lock:
             self._confirmed_by_key.clear()
             self._total_confirmed_seen = 0
-            self._untrained_new_count = 0
             self._last_confirmed_class_id = None
             self._last_confirmed_class_name = None
+            self._active_snapshot = None
 
     def has_confirmed_new_data(self) -> bool:
         with self._lock:
@@ -103,28 +240,47 @@ class ExperienceReplayBuffer:
                     classes.add(c)
             return sorted(classes)
 
-    def get_prototype_buckets(self, base_only: bool = False) -> dict[tuple[int, str], list[Data]]:
-        """Return graph buckets keyed by (class_id, tag) for computing latent prototypes."""
+    def get_prototype_buckets(
+        self,
+        base_only: bool = False,
+        session_id: int | None = None,
+    ) -> dict[tuple[int, str], list[Data]]:
+        """Return strictly UNIQUE, UN-DUPLICATED original graph buckets for OOD prototype stats."""
         with self._lock:
             buckets: dict[tuple[int, str], list[Data]] = {}
             for cls_id, graphs in self._base_train_by_class.items():
                 if graphs:
                     buckets[(cls_id, "base")] = list(graphs)
             if not base_only:
-                for (cls_id, tag), graphs in self._confirmed_by_key.items():
-                    if graphs:
-                        buckets[(cls_id, tag)] = list(graphs)
+                if (
+                    session_id is not None
+                    and self._active_snapshot is not None
+                    and self._active_snapshot.session_id == session_id
+                ):
+                    for key, graphs in self._active_snapshot.confirmed_buckets.items():
+                        if graphs:
+                            buckets[key] = list(graphs)
+                else:
+                    for key, recs in self._confirmed_by_key.items():
+                        if recs:
+                            buckets[key] = [r.graph for r in recs]
             return buckets
 
     def get_counts(self) -> dict[str, int]:
         with self._lock:
             confirmed_buffered = sum(len(v) for v in self._confirmed_by_key.values())
+            untrained_cnt = sum(
+                1
+                for recs in self._confirmed_by_key.values()
+                for r in recs
+                if not r.trained
+            )
             incremental_seen = sum(
                 len(v) for (cid, _), v in self._confirmed_by_key.items() if cid >= 4
             )
             return {
                 "confirmed_buffer_count": confirmed_buffered,
-                "untrained_new_count": self._untrained_new_count,
+                "untrained_new_count": untrained_cnt,
                 "total_confirmed_seen": self._total_confirmed_seen,
                 "incremental_class_buffered": incremental_seen,
                 "base_train_count": sum(len(v) for v in self._base_train_by_class.values()),
@@ -134,10 +290,16 @@ class ExperienceReplayBuffer:
     def build_training_batch(
         self,
         replay_per_class: int = 12,
-        new_oversample: int = 5,
+        confirmed_cap_per_class: int = REPLAY_CONFIRMED_CAP_PER_CLASS,
         seed: int | None = None,
+        session_id: int | None = None,
     ) -> tuple[list[Data], int, int, list[int], dict[int, int]]:
-        """Create stratified replay + confirmed new/variant batch and exact per-class counts."""
+        """Create stratified replay + bounded-quota confirmed batch (never mutates prototype buckets).
+
+        Each confirmed class bucket is strictly capped at `confirmed_cap_per_class` (default 18):
+        - If unique stored samples m >= cap: random sample WITHOUT replacement (0 duplicates).
+        - If 0 < m < cap: cyclic oversampling ONLY up to cap (prevents n_k inflation & forgetting).
+        """
         rng = random.Random(seed)
         with self._lock:
             replay_samples: list[Data] = []
@@ -147,22 +309,33 @@ class ExperienceReplayBuffer:
                 k = min(replay_per_class, len(pool))
                 replay_samples.extend(rng.sample(pool, k))
 
-            confirmed_buckets = [
-                (key, list(graphs))
-                for key, graphs in self._confirmed_by_key.items()
-                if graphs
-            ]
+            if session_id is not None:
+                snap = self.freeze_session_snapshot(session_id)
+                confirmed_buckets = [
+                    (key, list(graphs))
+                    for key, graphs in snap.confirmed_buckets.items()
+                    if graphs
+                ]
+            else:
+                confirmed_buckets = [
+                    (key, [r.graph for r in recs])
+                    for key, recs in self._confirmed_by_key.items()
+                    if recs
+                ]
 
         replay_count = len(replay_samples)
         combined_raw = list(replay_samples)
         raw_new_count = 0
+        cap = max(1, int(confirmed_cap_per_class))
 
         for (_cls_id, _tag), bucket in confirmed_buckets:
             m = len(bucket)
             raw_new_count += m
-            target_n = max(m * new_oversample, replay_per_class * 2)
-            for i in range(target_n):
-                combined_raw.append(bucket[i % m])
+            if m >= cap:
+                combined_raw.extend(rng.sample(bucket, cap))
+            else:
+                for i in range(cap):
+                    combined_raw.append(bucket[i % m])
 
         class_counts: dict[int, int] = defaultdict(int)
         combined: list[Data] = []
@@ -185,8 +358,8 @@ class ExperienceReplayBuffer:
         with self._lock:
             base_eval = list(self._test_base[:max_base])
             new_eval: list[Data] = []
-            for graphs in self._confirmed_by_key.values():
-                new_eval.extend(graphs)
+            for recs in self._confirmed_by_key.values():
+                new_eval.extend(r.graph for r in recs)
         return base_eval, new_eval
 
     def sample_base_graph(self, class_id: int | None = None) -> Data:

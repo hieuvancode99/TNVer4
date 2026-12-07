@@ -106,7 +106,9 @@ class AutoEventGate:
         self.current_session_id: int = 0
         self.model_version: int = 1
         self.last_trigger_ts: float = 0.0
+        self.last_session_completed_ts: float = 0.0
 
+        self._active_session_id: int | None = None
         self._session_cfg: dict[str, Any] = {}
         self._remaining_rounds_in_session: int = 0
         self._total_rounds_in_session: int = 0
@@ -134,6 +136,7 @@ class AutoEventGate:
                 self.state == "ROUND_IN_PROGRESS"
                 or self._remaining_rounds_in_session > 0
                 or self._trigger_event.is_set()
+                or self._active_session_id is not None
             )
 
     def request_auto_trigger(self, req: AutoFLSignalRequest) -> tuple[bool, str]:
@@ -142,20 +145,19 @@ class AutoEventGate:
         with self._lock:
             if not self.auto_fl_enabled:
                 return False, "Auto-FL session trigger is currently paused by SOC operator"
-            if (
-                self.state == "ROUND_IN_PROGRESS"
-                or self._remaining_rounds_in_session > 0
-                or self._trigger_event.is_set()
-            ):
+            if self.is_busy():
                 return False, "An FL session is already queued or in progress"
-            elapsed = now - self.last_trigger_ts
-            if self.last_trigger_ts > 0 and elapsed < self.cooldown_sec:
-                remaining = round(self.cooldown_sec - elapsed, 1)
-                return False, f"FL session cooldown active ({remaining}s remaining)"
+            if self.last_session_completed_ts > 0:
+                elapsed = now - self.last_session_completed_ts
+                if elapsed < self.cooldown_sec:
+                    remaining = round(self.cooldown_sec - elapsed, 1)
+                    return False, f"FL post-session cooldown active ({remaining}s remaining)"
 
             rounds = max(1, min(10, int(req.rounds_per_session or DEFAULT_ROUNDS_PER_SESSION)))
             self.last_trigger_ts = now
             self.current_session_id += 1
+            self._active_session_id = self.current_session_id
+            self.state = "ROUND_IN_PROGRESS"
             self._total_rounds_in_session = rounds
             self._remaining_rounds_in_session = rounds
             self._session_cfg = {
@@ -197,18 +199,20 @@ class AutoEventGate:
         trigger_mode: str = "MANUAL_SOC_TRIGGER",
         triggered_by: str = "soc_operator",
     ) -> tuple[bool, str]:
-        """Trigger a multi-round FL session manually from SOC Dashboard or Periodic Scheduler."""
+        """Trigger a multi-round FL session manually from SOC Dashboard or Periodic Scheduler.
+
+        Manual trigger intentionally bypasses the post-session Auto-FL cooldown,
+        while strictly rejecting concurrent launches whenever a session is already in progress.
+        """
         with self._lock:
-            if (
-                self.state == "ROUND_IN_PROGRESS"
-                or self._remaining_rounds_in_session > 0
-                or self._trigger_event.is_set()
-            ):
+            if self.is_busy():
                 return False, "An FL session is already queued or in progress"
 
             rounds = max(1, min(10, int(req.rounds_per_session or DEFAULT_ROUNDS_PER_SESSION)))
             self.last_trigger_ts = time.time()
             self.current_session_id += 1
+            self._active_session_id = self.current_session_id
+            self.state = "ROUND_IN_PROGRESS"
             self._total_rounds_in_session = rounds
             self._remaining_rounds_in_session = rounds
             branch_mode = (
@@ -259,18 +263,62 @@ class AutoEventGate:
                     cfg["round_in_session"] = round_in_session
                     cfg["total_rounds_in_session"] = total
                     return cfg
-                self.state = "WAITING_FOR_TRIGGER"
+                if self._active_session_id is None:
+                    self.state = "WAITING_FOR_TRIGGER"
 
             self._trigger_event.wait(timeout=poll_sec)
         return None
 
     def mark_round_completed(self, update_event: dict[str, Any]) -> None:
+        """Record per-round audit event; session lock stays held until complete_session/abort_session."""
         with self._lock:
-            if self._remaining_rounds_in_session == 0:
-                self.state = "WAITING_FOR_TRIGGER"
             self.round_history.append(update_event)
             if len(self.round_history) > 50:
                 self.round_history = self.round_history[-50:]
+
+    def complete_session(self, session_id: int | None = None) -> None:
+        """Mark active FL session complete, release session lock, and start post-session cooldown."""
+        with self._lock:
+            if session_id is not None and self._active_session_id not in (None, session_id):
+                return
+            self._remaining_rounds_in_session = 0
+            self._total_rounds_in_session = 0
+            self._active_session_id = None
+            self._session_cfg = {}
+            self._trigger_event.clear()
+            self.state = "WAITING_FOR_TRIGGER"
+            self.last_session_completed_ts = time.time()
+
+    def abort_session(self, reason: str = "session_aborted", session_id: int | None = None) -> int | None:
+        """Unconditionally release active session lock on gRPC error/timeout without bumping version."""
+        with self._lock:
+            aborted_id = self._active_session_id
+            if session_id is not None and aborted_id not in (None, session_id):
+                return None
+            was_active = self.is_busy()
+            self._remaining_rounds_in_session = 0
+            self._total_rounds_in_session = 0
+            self._active_session_id = None
+            self._session_cfg = {}
+            self._trigger_event.clear()
+            self.state = "WAITING_FOR_TRIGGER"
+
+        if was_active:
+            self.emit(
+                {
+                    "event_type": "fl_lifecycle",
+                    "stage": "SESSION_ABORTED",
+                    "timestamp": utc_now_iso(),
+                    "session_id": aborted_id,
+                    "reason": reason,
+                    "model_version": self.model_version,
+                    "message": (
+                        f"[SESSION ABORTED] Session #{aborted_id or '?'} rolled back ({reason}); "
+                        f"session lock released, Global Model remains v{self.model_version}."
+                    ),
+                }
+            )
+        return aborted_id
 
     def update_last_round_eval(self, acc_base: float | None, acc_new: float | None) -> None:
         with self._lock:
@@ -290,12 +338,14 @@ class AutoEventGate:
             self._trigger_event.clear()
             self._remaining_rounds_in_session = 0
             self._total_rounds_in_session = 0
+            self._active_session_id = None
             self._session_cfg = {}
             self.state = "WAITING_FOR_TRIGGER"
             self.current_round = 0
             self.current_session_id = 0
             self.model_version = 1
             self.last_trigger_ts = 0.0
+            self.last_session_completed_ts = 0.0
             self.round_history.clear()
             self.fl_timeline.clear()
             self.schema_registry.reset()
@@ -320,9 +370,11 @@ class AutoEventGate:
                 "periodic_fl_interval_sec": self.periodic_fl_interval_sec,
                 "current_round": self.current_round,
                 "current_session_id": self.current_session_id,
+                "active_session_id": self._active_session_id,
                 "model_version": self.model_version,
                 "schema": self.schema_registry.get_state().model_dump(),
                 "cooldown_sec": self.cooldown_sec,
+                "last_session_completed_ts": self.last_session_completed_ts,
                 "round_history": list(self.round_history),
                 "fl_timeline": list(self.fl_timeline[-35:]),
             }

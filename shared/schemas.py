@@ -157,6 +157,7 @@ class FLWeightUpdateEvent(BaseModel):
     triggered_by: str
     branch_mode: str = "DRIFT_EXISTING_CLASS"
     new_model_version: int
+    is_published: bool = True
     schema_version: int = 1
     class_names: list[str] = Field(default_factory=list)
     strategy: str = "StandardFedAvg+FedRS"

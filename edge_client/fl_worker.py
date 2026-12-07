@@ -40,16 +40,21 @@ class IoTGATFlowerClient(fl.client.NumPyClient):
         model_store: ThreadSafeModelStore,
         replay_buffer: ExperienceReplayBuffer,
         on_fl_event: Callable[[dict[str, Any]], None] | None = None,
-        on_session_completed: Callable[[], None] | None = None,
+        on_session_started: Callable[[int], None] | None = None,
+        on_session_completed: Callable[[], Any] | None = None,
+        on_session_aborted: Callable[[int | None], None] | None = None,
     ) -> None:
         self.client_id = client_id
         self.domain = domain
         self.model_store = model_store
         self.replay_buffer = replay_buffer
         self._on_fl_event = on_fl_event
+        self._on_session_started = on_session_started
         self._on_session_completed = on_session_completed
+        self._on_session_aborted = on_session_aborted
 
         self.fl_state: str = "IDLE"
+        self._active_session_id: int | None = None
         self.raw_data_sent_bytes: int = 0
         self.total_weight_kb_sent: float = 0.0
         self.last_train_history: list[dict[str, Any]] = []
@@ -57,10 +62,37 @@ class IoTGATFlowerClient(fl.client.NumPyClient):
 
     def reset(self) -> None:
         self.fl_state = "IDLE"
+        self._active_session_id = None
         self.raw_data_sent_bytes = 0
         self.total_weight_kb_sent = 0.0
         self.last_train_history.clear()
         self.round_logs.clear()
+
+    def abort_session(self, session_id: int | None = None, reason: str = "session_aborted") -> int:
+        """Roll back local frozen snapshot on session failure/timeout so samples stay untrained."""
+        preserved = self.replay_buffer.rollback_session_snapshot(session_id=session_id)
+        if session_id is None or self._active_session_id == session_id:
+            self._active_session_id = None
+        self.fl_state = "IDLE"
+        if self._on_session_aborted is not None:
+            try:
+                self._on_session_aborted(session_id)
+            except Exception:
+                pass
+        evt = {
+            "event_type": "fl_client_step",
+            "timestamp": utc_now_iso(),
+            "client_id": self.client_id,
+            "session_id": session_id,
+            "stage": "IDLE",
+            "message": (
+                f"[SESSION ABORTED] Phiên #{session_id or '?'} rollback ({reason}) — "
+                f"đã giữ nguyên {preserved} mẫu chưa train để thử lại."
+            ),
+        }
+        self.round_logs.insert(0, evt)
+        self._emit(evt)
+        return preserved
 
     def _emit(self, payload: dict[str, Any]) -> None:
         if self._on_fl_event is not None:
@@ -87,6 +119,16 @@ class IoTGATFlowerClient(fl.client.NumPyClient):
             config.get("num_classes", infer_num_classes_from_ndarrays(parameters))
         )
 
+        # On Round 1 of a session, lock auto-collection & freeze exact sample-ID snapshot for R1..Rn
+        if round_in_sess == 1 or self._active_session_id != session_id:
+            self._active_session_id = session_id
+            if self._on_session_started is not None:
+                try:
+                    self._on_session_started(session_id)
+                except Exception:
+                    pass
+            self.replay_buffer.freeze_session_snapshot(session_id)
+
         self.fl_state = "RECEIVING_GLOBAL"
         self._emit(
             {
@@ -100,163 +142,168 @@ class IoTGATFlowerClient(fl.client.NumPyClient):
                 "stage": "RECEIVING_GLOBAL",
                 "message": (
                     f"[Session #{session_id} R{round_in_sess}/{total_in_sess}] "
-                    f"Received Global Model ({num_classes} classes) via gRPC. Building off-lock shadow model..."
+                    f"Received {'Staging' if round_in_sess > 1 else 'Global'} weights "
+                    f"({num_classes} classes) via gRPC. Building off-lock shadow model..."
                 ),
             }
         )
 
-        # Build clean shadow model matching Server's dynamic num_classes completely OFF-LOCK
-        shadow_model = create_botnet_gat(num_classes=num_classes)
-        set_model_ndarrays(shadow_model, parameters)
-        shadow_model.train()
+        try:
+            # Build clean shadow model matching Server's dynamic num_classes completely OFF-LOCK
+            shadow_model = create_botnet_gat(num_classes=num_classes)
+            set_model_ndarrays(shadow_model, parameters)
+            shadow_model.train()
 
-        (
-            train_graphs,
-            new_count,
-            replay_count,
-            present_classes,
-            class_counts,
-        ) = self.replay_buffer.build_training_batch()
+            (
+                train_graphs,
+                new_count,
+                replay_count,
+                present_classes,
+                class_counts,
+            ) = self.replay_buffer.build_training_batch(session_id=session_id)
 
-        # FedRS Frozen-Anchor setup:
-        # - Missing incremental head rows (c >= 4 absent on this client) are kept FROZEN (zero-grad +
-        #   exact weight restore + Server FedRS masked aggregation) so they never suffer false-negative
-        #   updates.
-        # - When this client trains a NEW incremental class (e.g., Slowloris cls=5) while another
-        #   incremental class already exists (e.g., BruteForce cls=4), keeping the frozen anchor logit
-        #   in the softmax denominator lets the backbone & new row explicitly push Slowloris embeddings
-        #   away from BruteForce's hyperplane WITHOUT modifying BruteForce's head row or sharing raw data!
-        active_cols = list(range(min(BASE_NUM_CLASSES, num_classes))) + [
-            c for c in range(BASE_NUM_CLASSES, num_classes) if c in present_classes
-        ]
-        missing_inc_cols = [
-            c for c in range(BASE_NUM_CLASSES, num_classes) if c not in present_classes
-        ]
-        has_local_inc = any(c >= BASE_NUM_CLASSES for c in present_classes)
-        use_fedrs_mask = len(missing_inc_cols) > 0
-        # Replay-only clients (no local incremental class) use pure Restricted Softmax;
-        # Clients holding an incremental class use Frozen-Anchor Full Softmax for inter-class separation.
-        use_restricted_softmax = use_fedrs_mask and (not has_local_inc)
-        col_remap = {orig_c: idx for idx, orig_c in enumerate(active_cols)}
-        active_cols_tensor = torch.tensor(active_cols, dtype=torch.long)
+            # FedRS Frozen-Anchor setup:
+            # - Missing incremental head rows (c >= 4 absent on this client) are kept FROZEN (zero-grad +
+            #   exact weight restore + Server FedRS masked aggregation) so they never suffer false-negative
+            #   updates.
+            # - When this client trains a NEW incremental class (e.g., Slowloris cls=5) while another
+            #   incremental class already exists (e.g., BruteForce cls=4), keeping the frozen anchor logit
+            #   in the softmax denominator lets the backbone & new row explicitly push Slowloris embeddings
+            #   away from BruteForce's hyperplane WITHOUT modifying BruteForce's head row or sharing raw data!
+            active_cols = list(range(min(BASE_NUM_CLASSES, num_classes))) + [
+                c for c in range(BASE_NUM_CLASSES, num_classes) if c in present_classes
+            ]
+            missing_inc_cols = [
+                c for c in range(BASE_NUM_CLASSES, num_classes) if c not in present_classes
+            ]
+            has_local_inc = any(c >= BASE_NUM_CLASSES for c in present_classes)
+            use_fedrs_mask = len(missing_inc_cols) > 0
+            # Replay-only clients (no local incremental class) use pure Restricted Softmax;
+            # Clients holding an incremental class use Frozen-Anchor Full Softmax for inter-class separation.
+            use_restricted_softmax = use_fedrs_mask and (not has_local_inc)
+            col_remap = {orig_c: idx for idx, orig_c in enumerate(active_cols)}
+            active_cols_tensor = torch.tensor(active_cols, dtype=torch.long)
 
-        # Snapshot frozen incremental rows to protect them from AdamW weight decay / momentum drift
-        frozen_head_w = shadow_model.classifier[4].weight.detach().clone()
-        frozen_head_b = shadow_model.classifier[4].bias.detach().clone()
+            # Snapshot frozen incremental rows to protect them from AdamW weight decay / momentum drift
+            frozen_head_w = shadow_model.classifier[4].weight.detach().clone()
+            frozen_head_b = shadow_model.classifier[4].bias.detach().clone()
 
-        # Clients with new confirmed data train full local_epochs; replay-only anchor clients keep gentle epochs
-        effective_epochs = local_epochs if new_count > 0 else max(1, min(2, local_epochs))
+            # Clients with new confirmed data train full local_epochs; replay-only anchor clients keep gentle epochs
+            effective_epochs = local_epochs if new_count > 0 else max(1, min(2, local_epochs))
 
-        loader = DataLoader(train_graphs, batch_size=16, shuffle=True)
+            loader = DataLoader(train_graphs, batch_size=16, shuffle=True)
 
-        # Differential LR: keep GAT backbone gentle & aligned across disjoint clients (prevents
-        # backbone client-drift so Server CCVR prototypes remain in the exact shared latent space),
-        # while training the classifier head briskly.
-        backbone_params = [
-            p for name, p in shadow_model.named_parameters() if not name.startswith("classifier")
-        ]
-        head_params = [
-            p for name, p in shadow_model.named_parameters() if name.startswith("classifier")
-        ]
-        backbone_lr_mult = 0.15 if (use_fedrs_mask and has_local_inc) else 0.25
-        optimizer = torch.optim.AdamW(
-            [
-                {"params": backbone_params, "lr": lr * backbone_lr_mult},
-                {"params": head_params, "lr": lr * 1.8},
-            ],
-            weight_decay=1e-4,
-        )
-        criterion = nn.CrossEntropyLoss()
+            # Differential LR: keep GAT backbone gentle & aligned across disjoint clients (prevents
+            # backbone client-drift so Server CCVR prototypes remain in the exact shared latent space),
+            # while training the classifier head briskly.
+            backbone_params = [
+                p for name, p in shadow_model.named_parameters() if not name.startswith("classifier")
+            ]
+            head_params = [
+                p for name, p in shadow_model.named_parameters() if name.startswith("classifier")
+            ]
+            backbone_lr_mult = 0.15 if (use_fedrs_mask and has_local_inc) else 0.25
+            optimizer = torch.optim.AdamW(
+                [
+                    {"params": backbone_params, "lr": lr * backbone_lr_mult},
+                    {"params": head_params, "lr": lr * 1.8},
+                ],
+                weight_decay=1e-4,
+            )
+            criterion = nn.CrossEntropyLoss()
 
-        self.fl_state = "LOCAL_TRAINING"
-        epoch_history: list[dict[str, Any]] = []
-        last_loss = 0.0
-        mode_label = (
-            f"FedRS Frozen-Anchor ({len(active_cols)}/{num_classes} cls)"
-            if (use_fedrs_mask and has_local_inc)
-            else f"FedRS Masked ({len(active_cols)}/{num_classes} cls)"
-            if use_fedrs_mask
-            else f"Full {num_classes}-Class + Replay"
-        )
-
-        for ep in range(1, effective_epochs + 1):
-            total_loss = 0.0
-            correct = 0
-            total = 0
-
-            for batch in loader:
-                optimizer.zero_grad()
-                out = shadow_model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
-                if use_restricted_softmax:
-                    # Pure FedRS Restricted Softmax for replay-only clients
-                    masked_out = out[:, active_cols_tensor]
-                    mapped_y = torch.tensor(
-                        [col_remap[int(v)] for v in batch.y.tolist()], dtype=torch.long
-                    )
-                    loss = criterion(masked_out, mapped_y)
-                    preds = masked_out.argmax(dim=-1)
-                    correct += int((preds == mapped_y).sum().item())
-                else:
-                    # Full Softmax (with frozen missing incremental head rows if any)
-                    loss = criterion(out, batch.y)
-                    preds = out.argmax(dim=-1)
-                    correct += int((preds == batch.y).sum().item())
-
-                loss.backward()
-                if use_fedrs_mask:
-                    # Explicitly zero gradients on unseen incremental classifier rows
-                    for m_col in missing_inc_cols:
-                        if shadow_model.classifier[4].weight.grad is not None:
-                            shadow_model.classifier[4].weight.grad[m_col].zero_()
-                        if shadow_model.classifier[4].bias.grad is not None:
-                            shadow_model.classifier[4].bias.grad[m_col].zero_()
-
-                optimizer.step()
-                if use_fedrs_mask:
-                    # Keep unseen incremental head rows bit-for-bit frozen against AdamW decay
-                    with torch.no_grad():
-                        for m_col in missing_inc_cols:
-                            shadow_model.classifier[4].weight[m_col].copy_(frozen_head_w[m_col])
-                            shadow_model.classifier[4].bias[m_col].copy_(frozen_head_b[m_col])
-                total_loss += float(loss.item()) * batch.num_graphs
-                total += int(batch.num_graphs)
-
-            ep_loss = total_loss / max(1, total)
-            ep_acc = (correct / max(1, total)) * 100.0
-            last_loss = ep_loss
-            ep_record = {
-                "session_id": session_id,
-                "round_id": server_round,
-                "round_in_session": round_in_sess,
-                "epoch": ep,
-                "total_epochs": effective_epochs,
-                "loss": round(ep_loss, 4),
-                "acc": round(ep_acc, 2),
-                "mode": mode_label,
-            }
-            epoch_history.append(ep_record)
-            self._emit(
-                {
-                    "event_type": "fl_local_epoch",
-                    "timestamp": utc_now_iso(),
-                    "client_id": self.client_id,
-                    **ep_record,
-                }
+            self.fl_state = "LOCAL_TRAINING"
+            epoch_history: list[dict[str, Any]] = []
+            last_loss = 0.0
+            mode_label = (
+                f"FedRS Frozen-Anchor ({len(active_cols)}/{num_classes} cls)"
+                if (use_fedrs_mask and has_local_inc)
+                else f"FedRS Masked ({len(active_cols)}/{num_classes} cls)"
+                if use_fedrs_mask
+                else f"Full {num_classes}-Class + Replay"
             )
 
-        self.last_train_history = epoch_history
-        trained_ndarrays = get_model_ndarrays(shadow_model)
-        delta_info = compute_weight_delta_metrics(parameters, trained_ndarrays)
-        payload_kb = float(delta_info["payload_kb"])
-        self.total_weight_kb_sent = round(self.total_weight_kb_sent + payload_kb, 2)
+            for ep in range(1, effective_epochs + 1):
+                total_loss = 0.0
+                correct = 0
+                total = 0
 
-        # Compute fresh latent prototypes from shadow_model (tiny 128-dim means, 0 B raw data)
-        local_proto_bank = compute_prototypes_from_graphs(
-            shadow_model, self.replay_buffer.get_prototype_buckets()
-        )
+                for batch in loader:
+                    optimizer.zero_grad()
+                    out = shadow_model(batch.x, batch.edge_index, batch.edge_attr, batch.batch)
+                    if use_restricted_softmax:
+                        # Pure FedRS Restricted Softmax for replay-only clients
+                        masked_out = out[:, active_cols_tensor]
+                        mapped_y = torch.tensor(
+                            [col_remap[int(v)] for v in batch.y.tolist()], dtype=torch.long
+                        )
+                        loss = criterion(masked_out, mapped_y)
+                        preds = masked_out.argmax(dim=-1)
+                        correct += int((preds == mapped_y).sum().item())
+                    else:
+                        # Full Softmax (with frozen missing incremental head rows if any)
+                        loss = criterion(out, batch.y)
+                        preds = out.argmax(dim=-1)
+                        correct += int((preds == batch.y).sum().item())
 
-        if new_count > 0 and round_in_sess >= total_in_sess:
-            self.replay_buffer.mark_new_trained()
+                    loss.backward()
+                    if use_fedrs_mask:
+                        # Explicitly zero gradients on unseen incremental classifier rows
+                        for m_col in missing_inc_cols:
+                            if shadow_model.classifier[4].weight.grad is not None:
+                                shadow_model.classifier[4].weight.grad[m_col].zero_()
+                            if shadow_model.classifier[4].bias.grad is not None:
+                                shadow_model.classifier[4].bias.grad[m_col].zero_()
+
+                    optimizer.step()
+                    if use_fedrs_mask:
+                        # Keep unseen incremental head rows bit-for-bit frozen against AdamW decay
+                        with torch.no_grad():
+                            for m_col in missing_inc_cols:
+                                shadow_model.classifier[4].weight[m_col].copy_(frozen_head_w[m_col])
+                                shadow_model.classifier[4].bias[m_col].copy_(frozen_head_b[m_col])
+                    total_loss += float(loss.item()) * batch.num_graphs
+                    total += int(batch.num_graphs)
+
+                ep_loss = total_loss / max(1, total)
+                ep_acc = (correct / max(1, total)) * 100.0
+                last_loss = ep_loss
+                ep_record = {
+                    "session_id": session_id,
+                    "round_id": server_round,
+                    "round_in_session": round_in_sess,
+                    "epoch": ep,
+                    "total_epochs": effective_epochs,
+                    "loss": round(ep_loss, 4),
+                    "acc": round(ep_acc, 2),
+                    "mode": mode_label,
+                }
+                epoch_history.append(ep_record)
+                self._emit(
+                    {
+                        "event_type": "fl_local_epoch",
+                        "timestamp": utc_now_iso(),
+                        "client_id": self.client_id,
+                        **ep_record,
+                    }
+                )
+
+            self.last_train_history = epoch_history
+            trained_ndarrays = get_model_ndarrays(shadow_model)
+            delta_info = compute_weight_delta_metrics(parameters, trained_ndarrays)
+            payload_kb = float(delta_info["payload_kb"])
+            self.total_weight_kb_sent = round(self.total_weight_kb_sent + payload_kb, 2)
+
+            # Compute OOD prototypes STRICTLY on unique, un-duplicated original graphs from the frozen snapshot!
+            local_proto_bank = compute_prototypes_from_graphs(
+                shadow_model,
+                self.replay_buffer.get_prototype_buckets(session_id=session_id),
+            )
+            # Do NOT mark samples trained here: wait until R3/3 hot-reload confirms published v(t+1) in evaluate()!
+        except Exception as exc:
+            logger.exception("[%s] Local fit failed on S%d R%d: %s", self.client_id, session_id, round_in_sess, exc)
+            self.abort_session(session_id=session_id, reason=f"local_fit_error: {exc}")
+            raise
 
         self.fl_state = "UPLOADING_WEIGHTS"
         summary = {
@@ -330,7 +377,7 @@ class IoTGATFlowerClient(fl.client.NumPyClient):
             except Exception:
                 proto_bank = None
 
-        # ATOMIC HOT-RELOAD (<1ms pointer swap, supports dynamic K->K+1 classes!)
+        # 1. ATOMIC HOT-RELOAD (<1ms single-lock swap of GAT weights + Schema + OOD Prototypes/Radii)
         active_ver, delta_info = self.model_store.commit_global_weights(
             parameters,
             new_version=new_ver_hint,
@@ -339,11 +386,16 @@ class IoTGATFlowerClient(fl.client.NumPyClient):
             prototype_bank=proto_bank,
         )
 
-        if round_in_sess >= total_in_sess and self._on_session_completed is not None:
-            try:
-                self._on_session_completed()
-            except Exception:
-                pass
+        # 2. ONLY after published v(t+1) is committed atomically: mark frozen sample IDs trained
+        #    and run batched pending_ood pruning against the newly swapped model + prototypes!
+        if round_in_sess >= total_in_sess:
+            self.replay_buffer.commit_session_snapshot(session_id=session_id)
+            self._active_session_id = None
+            if self._on_session_completed is not None:
+                try:
+                    self._on_session_completed()
+                except Exception:
+                    pass
 
         # Evaluate post-hot-reload accuracy on local base test set & local confirmed new/variant buffer
         model, _, _, active_names, _ = self.model_store.get_inference_snapshot()

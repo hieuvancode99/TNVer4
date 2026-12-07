@@ -13,7 +13,7 @@ import numpy as np
 import requests
 import torch
 import torch.nn.functional as F
-from torch_geometric.data import Data
+from torch_geometric.data import Batch, Data
 
 from edge_client.model_store import ThreadSafeModelStore
 from edge_client.replay_buffer import ExperienceReplayBuffer
@@ -83,8 +83,9 @@ class LiveDefenseWorker:
         self.pending_ood: list[tuple[str, Data, np.ndarray, np.ndarray, float]] = []
         # Recent in-distribution samples kept strictly in local RAM for SOC false-negative override
         self._recent_in_dist: list[tuple[str, Data, np.ndarray, np.ndarray, float]] = []
-        # SOC-approved dual-space cluster anchors in current session -> auto-collects matching samples
+        # SOC-approved dual-space cluster anchors -> bounded top-up only until threshold
         self._confirmed_clusters: list[dict[str, Any]] = []
+        self._fl_session_active: bool = False
         self._last_fl_signal_ts: float = 0.0
 
     def reset(self) -> None:
@@ -103,12 +104,119 @@ class LiveDefenseWorker:
             self.pending_ood.clear()
             self._recent_in_dist.clear()
             self._confirmed_clusters.clear()
+            self._fl_session_active = False
             self._last_fl_signal_ts = 0.0
 
-    def on_fl_session_completed(self) -> None:
-        """Clear temporary session cluster anchors once Global Model + Prototypes hot-reload."""
+    def on_fl_session_started(self, session_id: int | None = None) -> None:
+        """Immediately halt silent auto-collection when an FL session begins (R1)."""
         with self._lock:
+            self._fl_session_active = True
             self._confirmed_clusters.clear()
+
+    def on_fl_session_aborted(self, session_id: int | None = None) -> None:
+        """Unlock local state after an aborted/rolled-back FL session."""
+        with self._lock:
+            self._fl_session_active = False
+            self._confirmed_clusters.clear()
+
+    def prune_pending_ood_with_active_model(self) -> dict[str, Any]:
+        """Re-evaluate quarantined pending_ood in ONE off-lock PyG batch against the atomically swapped model.
+
+        Any graph now classified In-Distribution by the newly hot-reloaded model + prototypes is pruned,
+        and a `pending_ood_pruned` event is emitted to both Local UI & Cloud SOC so no ghost OOD entries remain.
+        """
+        with self._lock:
+            snapshot = list(self.pending_ood)
+
+        model, model_ver, schema_ver, _class_names, prototype_bank = (
+            self.model_store.get_inference_snapshot()
+        )
+        if not snapshot:
+            return {
+                "pruned_count": 0,
+                "pruned_event_ids": [],
+                "remaining_pending_ood_count": 0,
+                "model_version": model_ver,
+            }
+
+        clean_graphs = [
+            Data(
+                x=g.x,
+                edge_index=g.edge_index,
+                edge_attr=g.edge_attr if g.edge_attr is not None else None,
+            )
+            for _, g, _, _, _ in snapshot
+        ]
+        batched = Batch.from_data_list(clean_graphs)
+        with torch.no_grad():
+            logits_all, embs_all = model(
+                batched.x,
+                batched.edge_index,
+                edge_attr=batched.edge_attr,
+                batch=batched.batch,
+                return_embedding=True,
+            )
+
+        pruned_ids: set[str] = set()
+        refreshed_ood: dict[str, tuple[np.ndarray, float]] = {}
+        for idx, (evt_id, _g, _old_emb, feat_np, _old_score) in enumerate(snapshot):
+            ood_res = score_ood(logits_all[idx], embs_all[idx], prototype_bank, feat_vec=feat_np)
+            if not ood_res.is_ood:
+                pruned_ids.add(evt_id)
+            else:
+                refreshed_ood[evt_id] = (
+                    embs_all[idx].detach().cpu().numpy().copy(),
+                    ood_res.ood_score,
+                )
+
+        with self._lock:
+            new_pending: list[tuple[str, Data, np.ndarray, np.ndarray, float]] = []
+            for item in self.pending_ood:
+                evt_id, g, emb_np, feat_np, score = item
+                if evt_id in pruned_ids:
+                    continue
+                if evt_id in refreshed_ood:
+                    new_emb, new_score = refreshed_ood[evt_id]
+                    new_pending.append((evt_id, g, new_emb, feat_np, new_score))
+                else:
+                    # Brand-new arrival queued during batch pass (already evaluated with new model)
+                    new_pending.append(item)
+            self.pending_ood = new_pending
+            remaining_cnt = len(self.pending_ood)
+
+        result = {
+            "event_type": "pending_ood_pruned",
+            "timestamp": utc_now_iso(),
+            "client_id": self.client_id,
+            "domain": self.domain,
+            "model_version": model_ver,
+            "schema_version": schema_ver,
+            "pruned_count": len(pruned_ids),
+            "pruned_event_ids": sorted(pruned_ids),
+            "remaining_pending_ood_count": remaining_cnt,
+            "message": (
+                f"[OOD PRUNED] Model v{model_ver} đã tự xả {len(pruned_ids)} mẫu OOD cũ "
+                f"(đã nhận diện In-Distribution), còn {remaining_cnt} mẫu chờ duyệt."
+            ),
+        }
+        if pruned_ids:
+            self._emit_local(result)
+            self._emit_cloud(result)
+            logger.info(
+                "[%s] Batched pending_ood prune after v%d: pruned=%d, remaining=%d",
+                self.client_id,
+                model_ver,
+                len(pruned_ids),
+                remaining_cnt,
+            )
+        return result
+
+    def on_fl_session_completed(self) -> dict[str, Any]:
+        """Clear session cluster anchors and batch-prune stale pending_ood after atomic v(t+1) swap."""
+        with self._lock:
+            self._fl_session_active = False
+            self._confirmed_clusters.clear()
+        return self.prune_pending_ood_with_active_model()
 
     def get_active_cluster_label(self) -> str | None:
         with self._lock:
@@ -242,15 +350,29 @@ class LiveDefenseWorker:
             to_confirm = list(self.pending_ood)
             self.pending_ood.clear()
 
-        if to_confirm:
-            embs = [emb for _, _, emb, _, _ in to_confirm]
-            feats = [ft for _, _, _, ft, _ in to_confirm]
-            anchor = np.mean(np.stack(embs, axis=0), axis=0)
-            norm = float(np.linalg.norm(anchor))
-            if norm > 1e-12:
-                anchor = anchor / norm
-            anchor_feat = np.mean(np.stack(feats, axis=0), axis=0).astype(np.float32)
-            with self._lock:
+        buf_count = self.replay_buffer.get_counts()["confirmed_buffer_count"]
+        for _, g, _, _, _ in to_confirm:
+            buf_count = self.replay_buffer.add_confirmed_graph(
+                g, class_id=int(target_class_id), class_name=target_class_name, tag=tag
+            )
+
+        untrained = self.replay_buffer.get_counts()["untrained_new_count"]
+
+        # Bounded auto-collection: ONLY register a cluster anchor if we still need more samples
+        # to reach threshold AND no FL session is currently running; disable immediately at threshold!
+        with self._lock:
+            if (
+                to_confirm
+                and untrained < self.auto_trigger_threshold
+                and not self._fl_session_active
+            ):
+                embs = [emb for _, _, emb, _, _ in to_confirm]
+                feats = [ft for _, _, _, ft, _ in to_confirm]
+                anchor = np.mean(np.stack(embs, axis=0), axis=0)
+                norm = float(np.linalg.norm(anchor))
+                if norm > 1e-12:
+                    anchor = anchor / norm
+                anchor_feat = np.mean(np.stack(feats, axis=0), axis=0).astype(np.float32)
                 self._confirmed_clusters.append(
                     {
                         "anchor_emb": anchor.astype(np.float32),
@@ -261,16 +383,15 @@ class LiveDefenseWorker:
                         "branch_mode": branch_mode,
                     }
                 )
+            elif untrained >= self.auto_trigger_threshold or self._fl_session_active:
+                self._confirmed_clusters.clear()
 
-        buf_count = self.replay_buffer.get_counts()["confirmed_buffer_count"]
-        for _, g, _, _, _ in to_confirm:
-            buf_count = self.replay_buffer.add_confirmed_graph(
-                g, class_id=int(target_class_id), class_name=target_class_name, tag=tag
-            )
-
-        untrained = self.replay_buffer.get_counts()["untrained_new_count"]
         fl_triggered = False
-        if trigger_fl_if_ready and untrained >= self.auto_trigger_threshold:
+        if (
+            trigger_fl_if_ready
+            and not self._fl_session_active
+            and untrained >= self.auto_trigger_threshold
+        ):
             fl_triggered = self._maybe_send_auto_fl_signal(
                 new_count=untrained,
                 target_class_id=int(target_class_id),
@@ -374,13 +495,27 @@ class LiveDefenseWorker:
 
         event_id = f"evt_{self.client_id}_{uuid.uuid4().hex[:8]}"
 
-        # Strict HITL Quarantine & Post-Approval Embedding Cluster Collection (0 B raw uploaded!)
+        # Strict HITL Quarantine & Bounded Post-Approval Cluster Collection (0 B raw uploaded!)
         auto_fl_triggered = False
         matched_cluster_name = None
         if ood_res.is_ood:
-            matched = self._match_confirmed_cluster(emb_np, feat_np)
+            cur_untrained = self.replay_buffer.get_counts()["untrained_new_count"]
+            with self._lock:
+                allow_auto_collect = (
+                    (not self._fl_session_active)
+                    and cur_untrained < self.auto_trigger_threshold
+                    and bool(self._confirmed_clusters)
+                )
+                if not allow_auto_collect and self._confirmed_clusters:
+                    self._confirmed_clusters.clear()
+
+            matched = (
+                self._match_confirmed_cluster(emb_np, feat_np)
+                if allow_auto_collect
+                else None
+            )
             if matched is not None:
-                # SOC already approved this exact dual-space OOD cluster -> auto-collect toward threshold
+                # Top up confirmed buffer strictly until threshold, then immediately stop auto-collect!
                 matched_cluster_name = matched["class_name"]
                 self.replay_buffer.add_confirmed_graph(
                     graph,
@@ -390,6 +525,8 @@ class LiveDefenseWorker:
                 )
                 untrained = self.replay_buffer.get_counts()["untrained_new_count"]
                 if untrained >= self.auto_trigger_threshold:
+                    with self._lock:
+                        self._confirmed_clusters.clear()
                     auto_fl_triggered = self._maybe_send_auto_fl_signal(
                         new_count=untrained,
                         target_class_id=int(matched["class_id"]),

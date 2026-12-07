@@ -57,10 +57,11 @@ SERVER_GRPC_PORT: int = int(os.getenv("SERVER_GRPC_PORT", "8080"))
 
 # Event-Driven Multi-Round FL defaults (FedAvg + FedRS + Experience Replay)
 AUTO_TRIGGER_THRESHOLD: int = int(os.getenv("AUTO_TRIGGER_THRESHOLD", "5"))
-AUTO_FL_COOLDOWN_SEC: float = float(os.getenv("AUTO_FL_COOLDOWN_SEC", "6.0"))
+AUTO_FL_COOLDOWN_SEC: float = float(os.getenv("AUTO_FL_COOLDOWN_SEC", "15.0"))
 DEFAULT_ROUNDS_PER_SESSION: int = int(os.getenv("DEFAULT_ROUNDS_PER_SESSION", "3"))
 DEFAULT_LOCAL_EPOCHS: int = int(os.getenv("DEFAULT_LOCAL_EPOCHS", "3"))
 DEFAULT_LEARNING_RATE: float = float(os.getenv("DEFAULT_LEARNING_RATE", "0.0025"))
+REPLAY_CONFIRMED_CAP_PER_CLASS: int = int(os.getenv("REPLAY_CONFIRMED_CAP_PER_CLASS", "18"))
 PERIODIC_FL_INTERVAL_SEC: float = float(os.getenv("PERIODIC_FL_INTERVAL_SEC", "0.0"))  # 0 = disabled unless toggled
 
 # XAI defaults (tuned for fast CPU Edge execution & high Fidelity+)

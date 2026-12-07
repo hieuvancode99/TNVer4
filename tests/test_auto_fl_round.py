@@ -149,3 +149,147 @@ def test_true_sample_weighted_fedavg_and_fedrs_masked_incremental_head():
     decoded = decode_ndarrays_b64(bundle["weights_b64"])
     assert len(decoded) == len(agg_nd)
     assert np.allclose(decoded[head_w_idx], agg_nd[head_w_idx], atol=1e-6)
+
+
+def test_post_session_cooldown_manual_bypass_and_in_progress_lock():
+    """Verify Safety Constraint #4:
+    - Post-session cooldown starts ONLY when complete_session() is called.
+    - Manual trigger bypasses post-session cooldown, but is STRICTLY blocked while in_progress.
+    - Aborting a session unconditionally releases the lock.
+    """
+    from shared.schemas import ManualFLTriggerRequest
+
+    gate = AutoEventGate(cooldown_sec=15.0)
+    auto_req = AutoFLSignalRequest(
+        client_id="client1",
+        domain="smart_home",
+        target_class_id=2,
+        target_class_name="DoS",
+        branch_mode="DRIFT_EXISTING_CLASS",
+        new_samples_count=5,
+        model_version=1,
+        rounds_per_session=3,
+    )
+    manual_req = ManualFLTriggerRequest(rounds_per_session=3, local_epochs=2)
+
+    ok, _ = gate.request_auto_trigger(auto_req)
+    assert ok is True
+    assert gate.is_busy() is True
+
+    # While session is in_progress, BOTH auto and manual triggers MUST be rejected
+    ok_auto_busy, _ = gate.request_auto_trigger(auto_req)
+    ok_man_busy, _ = gate.request_manual_trigger(manual_req)
+    assert ok_auto_busy is False
+    assert ok_man_busy is False
+
+    # Complete session -> starts 15s post-session cooldown
+    gate.complete_session(session_id=1)
+    assert gate.is_busy() is False
+    assert gate.last_session_completed_ts > 0
+
+    # Immediately after completion, auto-trigger MUST be blocked by post-session cooldown
+    ok_auto_cd, msg_cd = gate.request_auto_trigger(auto_req)
+    assert ok_auto_cd is False
+    assert "cooldown" in msg_cd.lower()
+
+    # Manual trigger MUST bypass post-session cooldown when idle
+    ok_man_bypass, _ = gate.request_manual_trigger(manual_req)
+    assert ok_man_bypass is True
+    assert gate.is_busy() is True
+
+    # Manual trigger again while session #2 is in_progress MUST be rejected
+    ok_man_dup, _ = gate.request_manual_trigger(manual_req)
+    assert ok_man_dup is False
+
+    # Abort releases lock unconditionally
+    aborted_id = gate.abort_session(reason="simulated_grpc_error")
+    assert aborted_id == 2
+    assert gate.is_busy() is False
+    assert gate.state == "WAITING_FOR_TRIGGER"
+
+
+def test_staging_rounds_do_not_bump_version_and_rollback_clears_staging():
+    """Verify 1 Session = +1 Version, staging isolation on R1..R2, and rollback on R2 gRPC failure."""
+    reg = GlobalSchemaRegistry()
+    gate = AutoEventGate(schema_registry=reg, cooldown_sec=15.0)
+    aborted_notifications: list[tuple[int | None, str]] = []
+    strategy = DynamicFedAvgStrategy(
+        control_gate=gate,
+        min_clients=2,
+        on_session_aborted=lambda sid, rsn: aborted_notifications.append((sid, rsn)),
+    )
+
+    v1_nd = strategy.get_latest_global_ndarrays()
+    assert gate.model_version == 1
+
+    # Queue Session #1 (3 rounds)
+    ok, _ = gate.request_auto_trigger(
+        AutoFLSignalRequest(
+            client_id="client1",
+            domain="smart_home",
+            target_class_id=2,
+            target_class_name="DoS",
+            branch_mode="DRIFT_EXISTING_CLASS",
+            new_samples_count=5,
+            model_version=1,
+            rounds_per_session=3,
+        )
+    )
+    assert ok is True
+    cfg_r1 = gate.wait_for_trigger(poll_sec=0.05)
+    assert cfg_r1 is not None and cfg_r1["round_in_session"] == 1
+    strategy._active_round_cfg = cfg_r1
+    strategy.control_gate.current_round += 1
+
+    # R1/3: clients push modified weights -> MUST stay in staging only; v1 & sync bundle unchanged!
+    mod_nd = [a + 0.5 for a in v1_nd]
+    fit_res = fl.common.FitRes(
+        status=fl.common.Status(code=fl.common.Code.OK, message="ok"),
+        parameters=ndarrays_to_parameters(mod_nd),
+        num_examples=50,
+        metrics={
+            "client_id": "client1",
+            "domain": "smart_home",
+            "new_samples": 5,
+            "replay_samples": 36,
+            "local_loss": 0.2,
+            "local_epochs": 2,
+            "present_classes_json": json.dumps([0, 1, 2, 3]),
+            "class_counts_json": json.dumps({"0": 12, "1": 12, "2": 12, "3": 14}),
+            "local_prototypes_json": "[]",
+        },
+    )
+    agg_p1, m1 = strategy.aggregate_fit(
+        server_round=1,
+        results=[(None, fit_res), (None, fit_res)],  # type: ignore[list-item]
+        failures=[],
+    )
+    assert agg_p1 is not None
+    assert m1["is_published"] is False
+    assert m1["new_model_version"] == 1
+    assert gate.model_version == 1
+    assert strategy._staging_ndarrays is not None
+    assert strategy._ready_to_broadcast_eval is False
+    # /api/model/sync MUST STILL return committed v1 weights, NOT staging!
+    sync_mid = strategy.get_sync_bundle()
+    assert sync_mid["model_version"] == 1
+    assert np.allclose(decode_ndarrays_b64(sync_mid["weights_b64"])[0], v1_nd[0], atol=1e-6)
+
+    # Simulate gRPC failure on R2/3 (1 client fails, below min_clients=2) -> MUST rollback staging & unlock!
+    cfg_r2 = gate.wait_for_trigger(poll_sec=0.05)
+    assert cfg_r2 is not None and cfg_r2["round_in_session"] == 2
+    strategy._active_round_cfg = cfg_r2
+    agg_p2, _ = strategy.aggregate_fit(
+        server_round=2,
+        results=[(None, fit_res)],  # type: ignore[list-item]
+        failures=[RuntimeError("gRPC channel lost")],
+    )
+    assert agg_p2 is None
+    assert strategy._staging_ndarrays is None
+    assert strategy._parameters_dirty is True
+    assert gate.model_version == 1
+    assert gate.is_busy() is False
+    assert len(aborted_notifications) == 1
+    assert aborted_notifications[0][0] == 1
+    # Committed weights untouched!
+    assert np.allclose(strategy.get_latest_global_ndarrays()[0], v1_nd[0], atol=1e-6)

@@ -150,8 +150,16 @@ class ThreadSafeModelStore:
         old_params = self.get_parameters()
         delta_info = compute_weight_delta_metrics(old_params, ndarrays)
 
+        # Prepare updated prototype bank off-lock so the critical section is strictly pointer swaps
+        updated_bank: ClassPrototypeBank | None = None
+        if prototype_bank is not None and prototype_bank.entries:
+            updated_bank = self.get_prototype_bank()
+            for entry in prototype_bank.entries:
+                updated_bank.upsert(entry)
+
         t0 = time.perf_counter()
         with self._lock:
+            # Atomic swap of model weights + version + schema + OOD prototypes/radii in one lock
             self._active_model = staging
             if new_version is not None and int(new_version) > self._version:
                 self._version = int(new_version)
@@ -161,12 +169,8 @@ class ThreadSafeModelStore:
                 self._class_names = list(class_names)
             if schema_version is not None:
                 self._schema_version = int(schema_version)
-            if prototype_bank is not None and prototype_bank.entries:
-                # Merge incoming global prototypes while replacing matching (class_id, tag)
-                updated = self._prototype_bank.clone()
-                for entry in prototype_bank.entries:
-                    updated.upsert(entry)
-                self._prototype_bank = updated
+            if updated_bank is not None:
+                self._prototype_bank = updated_bank
             ver = self._version
             self._last_updated_ts = time.time()
             self._last_swap_ms = round((time.perf_counter() - t0) * 1000.0, 4)

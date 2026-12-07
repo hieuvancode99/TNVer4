@@ -276,6 +276,10 @@ function appendFLRoundRows(evt) {
   const tbody = document.getElementById("fl-rounds-tbody");
   if (tbody.querySelector("td[colspan]")) tbody.innerHTML = "";
   const isFCIL = evt.branch_mode === "FCIL_NEW_CLASS";
+  const isPublished = evt.is_published !== false;
+  const verTag = isPublished
+    ? `<span class="badge green" style="padding:1px 6px; font-size:0.7rem;">✓ v${evt.new_model_version}</span>`
+    : `<span style="color:#94a3b8; font-size:0.76rem;">(staging)</span>`;
   for (const c of evt.clients || []) {
     const incWeights = c.incremental_class_weights || {};
     const incStr = Object.keys(incWeights).length
@@ -285,7 +289,7 @@ function appendFLRoundRows(evt) {
       : "-";
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td><strong>S${evt.session_id} R${evt.round_in_session}/${evt.total_rounds_in_session}</strong> (v${evt.new_model_version})</td>
+      <td><strong>S${evt.session_id} R${evt.round_in_session}/${evt.total_rounds_in_session}</strong> ${verTag}</td>
       <td><span class="badge ${isFCIL ? 'purple' : 'cyan'}">${isFCIL ? 'FCIL K+1' : '4-Cls Drift'}</span></td>
       <td><strong>${c.client_id}</strong> (${c.domain})</td>
       <td>${c.new_samples} / ${c.replay_samples}</td>
@@ -313,6 +317,7 @@ function appendAlertRow(evt) {
 
   const pred = evt.prediction || {};
   const tr = document.createElement("tr");
+  if (evt.event_id) tr.dataset.eventId = evt.event_id;
   const tStr = new Date(evt.timestamp || Date.now()).toLocaleTimeString();
   const badgeCls = pred.is_ood ? "amber" : pred.class_id >= 4 ? "purple" : "red";
 
@@ -333,10 +338,37 @@ function appendAlertRow(evt) {
   while (tbody.children.length > 30) tbody.removeChild(tbody.lastChild);
 }
 
+function handlePendingOodPruned(evt) {
+  const prunedIds = new Set(evt.pruned_event_ids || []);
+  if (prunedIds.size > 0) {
+    const tbody = document.getElementById("alerts-tbody");
+    Array.from(tbody.querySelectorAll("tr[data-event-id]")).forEach((row) => {
+      if (prunedIds.has(row.dataset.eventId)) row.remove();
+    });
+    if (tbody.children.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="11" style="color:var(--muted); text-align:center;">Chưa nhận được cảnh báo XAI nào từ Edge Clients</td></tr>`;
+    }
+  }
+  const box = document.getElementById(`box-${evt.client_id}`);
+  if (box) {
+    const spans = box.querySelectorAll(".c-meta span");
+    spans.forEach((sp) => {
+      if (sp.textContent.includes("Pending OOD:")) {
+        const rem = evt.remaining_pending_ood_count || 0;
+        sp.innerHTML = `Pending OOD: <strong style="color:${rem > 0 ? '#fbbf24' : '#4ade80'}">${rem}</strong>`;
+      }
+    });
+  }
+  addTimelineLog(`[${evt.client_id}] ${evt.message}`, "#4ade80");
+}
+
 function updateFLWeightEvent(evt) {
   const numCls = (evt.class_names || currentSchema.class_names).length;
-  document.getElementById("global-ver-badge").textContent = `Model v${evt.new_model_version} (${numCls} cls)`;
-  document.getElementById("kpi-ver").textContent = `v${evt.new_model_version} (${numCls} Classes)`;
+  const isPublished = evt.is_published !== false;
+  if (isPublished) {
+    document.getElementById("global-ver-badge").textContent = `Model v${evt.new_model_version} (${numCls} cls)`;
+    document.getElementById("kpi-ver").textContent = `v${evt.new_model_version} (${numCls} Classes)`;
+  }
   document.getElementById("kpi-rounds").textContent = evt.round_id;
   document.getElementById("kpi-global-delta").textContent = evt.global_weight_delta_l2.toFixed(4);
   document.getElementById("kpi-inc-delta").textContent = (evt.incremental_head_delta_l2 || 0).toFixed(4);
@@ -346,8 +378,10 @@ function updateFLWeightEvent(evt) {
   renderLayerDeltas(evt.layer_deltas);
   appendFLRoundRows(evt);
   addTimelineLog(
-    `[S${evt.session_id} R${evt.round_in_session}/${evt.total_rounds_in_session}] ${evt.strategy} -> v${evt.new_model_version} | ||ΔW||₂=${evt.global_weight_delta_l2}`,
-    "#4ade80"
+    `[S${evt.session_id} R${evt.round_in_session}/${evt.total_rounds_in_session}] ${evt.strategy} -> ${
+      isPublished ? `✓ Published v${evt.new_model_version}` : "(staging)"
+    } | ||ΔW||₂=${evt.global_weight_delta_l2}`,
+    isPublished ? "#4ade80" : "#93c5fd"
   );
 }
 
@@ -542,11 +576,21 @@ function connectWS() {
     } else if (msg.event_type === "client_status") {
       renderClientCard(msg);
     } else if (msg.event_type === "fl_lifecycle") {
-      document.getElementById("fl-gate-badge").textContent = msg.stage;
-      addTimelineLog(msg.message, msg.stage === "SOC_TRIAGE_APPLIED" ? "#d8b4fe" : "#7dd3fc");
+      document.getElementById("fl-gate-badge").textContent =
+        msg.stage === "SESSION_ABORTED" ? "WAITING_FOR_TRIGGER" : msg.stage;
+      const logColor =
+        msg.stage === "SESSION_ABORTED"
+          ? "#f87171"
+          : msg.stage === "SOC_TRIAGE_APPLIED"
+          ? "#d8b4fe"
+          : "#7dd3fc";
+      addTimelineLog(msg.message, logColor);
     } else if (msg.event_type === "fl_weight_update") {
-      document.getElementById("fl-gate-badge").textContent = "BROADCASTING_MODEL";
+      document.getElementById("fl-gate-badge").textContent =
+        msg.is_published !== false ? "BROADCASTING_MODEL" : "ROUND_IN_PROGRESS";
       updateFLWeightEvent(msg);
+    } else if (msg.event_type === "pending_ood_pruned") {
+      handlePendingOodPruned(msg);
     } else if (msg.event_type === "fl_round_evaluated") {
       if (msg.session_completed) {
         document.getElementById("fl-gate-badge").textContent = "WAITING_FOR_TRIGGER";

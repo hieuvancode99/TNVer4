@@ -105,7 +105,9 @@ class EdgeClientRuntime:
             model_store=self.model_store,
             replay_buffer=self.replay_buffer,
             on_fl_event=self._on_fl_event,
+            on_session_started=self.defense_worker.on_fl_session_started,
             on_session_completed=self.defense_worker.on_fl_session_completed,
+            on_session_aborted=self.defense_worker.on_fl_session_aborted,
         )
         self.capture = LiveTrafficCapture(
             domain=domain,
@@ -142,8 +144,9 @@ class EdgeClientRuntime:
                 srv_classes = bundle.get("class_names", self.model_store.class_names)
                 srv_protos = ClassPrototypeBank.from_list(bundle.get("prototypes", []))
 
+                prev_ver = self.model_store.version
                 if (
-                    srv_ver > self.model_store.version
+                    srv_ver > prev_ver
                     or srv_schema_ver > self.model_store.schema_version
                     or len(srv_classes) != self.model_store.num_classes
                 ):
@@ -155,8 +158,20 @@ class EdgeClientRuntime:
                         schema_version=srv_schema_ver,
                         prototype_bank=srv_protos,
                     )
+                    if srv_ver > prev_ver:
+                        # Commit any local snapshot matching a missed R3/3 broadcast & batch-prune stale pending_ood
+                        if self.fl_client._active_session_id is not None:
+                            self.replay_buffer.commit_session_snapshot(
+                                session_id=self.fl_client._active_session_id
+                            )
+                            self.fl_client._active_session_id = None
+                        self.fl_client.fl_state = "HOT_RELOADED"
+                        self.defense_worker.on_fl_session_completed()
+                    snap = self.build_status_telemetry().model_dump()
+                    self._dispatch_local_ui({"event_type": "client_status", **snap})
+                    self._enqueue_cloud_event(snap)
                     logger.info(
-                        "[%s] Late-joiner synced to Global Model v%d (schema v%d: %s)",
+                        "[%s] Synced to Global Model v%d (schema v%d: %s)",
                         self.client_id,
                         srv_ver,
                         srv_schema_ver,
@@ -174,6 +189,33 @@ class EdgeClientRuntime:
         except Exception as exc:
             logger.debug("[%s] Server sync skipped (%s)", self.client_id, exc)
         return result
+
+    def check_and_sync_if_behind(self) -> dict[str, Any]:
+        """Lightweight /api/health version fallback: pulls /api/model/sync only if server is ahead & idle."""
+        if self.fl_client.fl_state in ("RECEIVING_GLOBAL", "LOCAL_TRAINING", "UPLOADING_WEIGHTS"):
+            return {"synced": False, "reason": "fl_in_progress"}
+        try:
+            resp = requests.get(f"{self.server_http_url}/api/health", timeout=2.0)
+            if not resp.ok:
+                return {"synced": False}
+            health = resp.json()
+            if health.get("fl_state") == "ROUND_IN_PROGRESS":
+                return {"synced": False, "reason": "server_round_in_progress"}
+            srv_ver = int(health.get("model_version", 1))
+            srv_schema = int(health.get("schema_version", 1))
+            if srv_ver > self.model_store.version or srv_schema > self.model_store.schema_version:
+                logger.info(
+                    "[%s] Heartbeat fallback detected version lag (local v%d/s%d < server v%d/s%d) -> syncing...",
+                    self.client_id,
+                    self.model_store.version,
+                    self.model_store.schema_version,
+                    srv_ver,
+                    srv_schema,
+                )
+                return self.sync_with_server()
+        except Exception:
+            pass
+        return {"synced": False}
 
     def _on_packet_logged(self, pkt_info: dict[str, Any]) -> None:
         with self._pkt_lock:
@@ -278,12 +320,16 @@ class EdgeClientRuntime:
                     await ws.send(self.build_status_telemetry().model_dump_json())
 
                     async def _sender():
+                        heartbeat_ticks = 0
                         while not self._stop_event.is_set():
                             try:
                                 item = await asyncio.wait_for(self._cloud_outbox.get(), timeout=3.0)  # type: ignore[union-attr]
                                 await ws.send(json.dumps(item))
                             except asyncio.TimeoutError:
+                                heartbeat_ticks += 1
                                 await ws.send(self.build_status_telemetry().model_dump_json())
+                                if heartbeat_ticks % 5 == 0:
+                                    await asyncio.to_thread(self.check_and_sync_if_behind)
 
                     async def _receiver():
                         async for raw in ws:
@@ -331,6 +377,22 @@ class EdgeClientRuntime:
                 await self.broadcast_local_ui({"event_type": "client_status", **snap})
                 self._enqueue_cloud_event(snap)
             return {"status": "schema_synced"}
+        if action == "sync_required":
+            res = await asyncio.to_thread(self.sync_with_server)
+            snap = self.build_status_telemetry().model_dump()
+            await self.broadcast_local_ui({"event_type": "client_status", **snap})
+            self._enqueue_cloud_event(snap)
+            return res
+        if action == "fl_session_aborted":
+            preserved = await asyncio.to_thread(
+                self.fl_client.abort_session,
+                cmd.get("session_id"),
+                str(cmd.get("reason", "server_session_aborted")),
+            )
+            snap = self.build_status_telemetry().model_dump()
+            await self.broadcast_local_ui({"event_type": "client_status", **snap})
+            self._enqueue_cloud_event(snap)
+            return {"status": "rolled_back", "preserved_untrained": preserved}
         if action == "quarantine_last":
             cnt = int(cmd.get("count", 1))
             res = await asyncio.to_thread(self.defense_worker.quarantine_recent_as_ood, cnt)

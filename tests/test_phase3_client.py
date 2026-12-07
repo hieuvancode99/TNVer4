@@ -44,7 +44,9 @@ def _make_edge_stack(client_id: str, domain: str, graphs_path):
         domain=domain,
         model_store=store,
         replay_buffer=buf,
+        on_session_started=defense.on_fl_session_started,
         on_session_completed=defense.on_fl_session_completed,
+        on_session_aborted=defense.on_fl_session_aborted,
     )
     return store, buf, defense, fl_client
 
@@ -56,15 +58,17 @@ def _run_multi_round_fl_session(
     num_rounds: int = 3,
     local_epochs: int = 4,
     branch_mode: str = "DRIFT_EXISTING_CLASS",
+    session_id: int = 1,
 ):
-    """Execute R genuine federated communication rounds (fit -> FedAvg/FedRS -> evaluate/hot-reload)."""
+    """Execute R genuine federated communication rounds (staging on R1..R(n-1), publish+hot-reload on Rn)."""
     strategy.ensure_head_matches_schema()
     schema = strategy.schema_registry.get_state()
+    ver_before = strategy.control_gate.model_version
     last_evals = (None, None)
 
     for r in range(1, num_rounds + 1):
         strategy._active_round_cfg = {
-            "session_id": 1,
+            "session_id": session_id,
             "round_in_session": r,
             "total_rounds_in_session": num_rounds,
             "branch_mode": branch_mode,
@@ -72,10 +76,10 @@ def _run_multi_round_fl_session(
             "triggered_by": "client1",
         }
         strategy.control_gate.current_round += 1
-        cur_nd = strategy.get_latest_global_ndarrays()
+        cur_nd = strategy.get_training_ndarrays()
         fit_cfg = {
             "server_round": r,
-            "session_id": 1,
+            "session_id": session_id,
             "round_in_session": r,
             "total_rounds_in_session": num_rounds,
             "local_epochs": local_epochs,
@@ -107,9 +111,20 @@ def _run_multi_round_fl_session(
         assert agg_params is not None
         global_next = parameters_to_ndarrays(agg_params)
 
+        if r < num_rounds:
+            assert agg_metrics["is_published"] is False
+            assert int(agg_metrics["new_model_version"]) == ver_before
+            assert strategy.control_gate.model_version == ver_before
+            assert strategy._ready_to_broadcast_eval is False
+            continue
+
+        assert agg_metrics["is_published"] is True
+        assert int(agg_metrics["new_model_version"]) == ver_before + 1
+        assert strategy.control_gate.model_version == ver_before + 1
+
         eval_cfg = {
             "server_round": r,
-            "session_id": 1,
+            "session_id": session_id,
             "round_in_session": r,
             "total_rounds_in_session": num_rounds,
             "new_model_version": int(agg_metrics["new_model_version"]),
@@ -120,6 +135,7 @@ def _run_multi_round_fl_session(
         }
         _, _, ev1 = fl_c1.evaluate(global_next, eval_cfg)
         _, _, ev2 = fl_c2.evaluate(global_next, eval_cfg)
+        strategy.control_gate.complete_session(session_id=session_id)
         last_evals = (ev1, ev2)
     return last_evals
 
@@ -214,7 +230,7 @@ def test_branch_a_4class_drift_adaptation_multi_round_fedavg():
     )
 
     assert store_c1.num_classes == 4 and store_c2.num_classes == 4
-    assert store_c2.version == 4  # v1 -> v2 -> v3 -> v4 (3 rounds)
+    assert store_c1.version == 2 and store_c2.version == 2  # 1 session (3 rounds) -> v1 -> v2
     assert ev2["eval_acc_base"] >= 78.0, f"Base 4-class accuracy degraded on Client 2: {ev2}"
 
     # Attack hits UNSEEN Client 2 (:9002) -> MUST classify as DoS (class 2) and IN-DISTRIBUTION!
@@ -272,7 +288,7 @@ def test_branch_b_dynamic_fcil_4_to_5_multi_round_fedavg_fedrs():
 
     assert store_c1.num_classes == 5 and store_c2.num_classes == 5
     assert store_c2.class_names[4] == "BruteForce_Attack"
-    assert store_c2.version == 4
+    assert store_c1.version == 2 and store_c2.version == 2
     assert ev2["eval_acc_base"] >= 78.0, f"Base 4-class accuracy degraded on Client 2: {ev2}"
     assert buf_c2.get_counts()["confirmed_buffer_count"] == 0, "Client 2 STILL has 0 local samples!"
 
@@ -331,9 +347,10 @@ def test_sequential_fcil_4_to_5_bruteforce_then_6_slowloris_on_client2():
     gate = AutoEventGate(schema_registry=reg, cooldown_sec=0.1)
     strategy = DynamicFedAvgStrategy(control_gate=gate, min_clients=2)
     _, ev2_s1 = _run_multi_round_fl_session(
-        strategy, fl_c1, fl_c2, num_rounds=3, local_epochs=4, branch_mode="FCIL_NEW_CLASS"
+        strategy, fl_c1, fl_c2, num_rounds=3, local_epochs=4, branch_mode="FCIL_NEW_CLASS", session_id=1
     )
-    assert store_c2.num_classes == 5 and store_c2.version == 4
+    assert store_c1.num_classes == 5 and store_c2.num_classes == 5
+    assert store_c1.version == 2 and store_c2.version == 2
     assert ev2_s1["eval_acc_base"] >= 78.0
 
     # Verify Client 2 recognizes BruteForce (both 36-pkt dry-run AND 18-pkt live window) as In-Distribution!
@@ -376,10 +393,10 @@ def test_sequential_fcil_4_to_5_bruteforce_then_6_slowloris_on_client2():
     assert buf_c2.get_counts()["confirmed_buffer_count"] == 5
 
     ev1_s2, ev2_s2 = _run_multi_round_fl_session(
-        strategy, fl_c1, fl_c2, num_rounds=3, local_epochs=4, branch_mode="FCIL_NEW_CLASS"
+        strategy, fl_c1, fl_c2, num_rounds=3, local_epochs=4, branch_mode="FCIL_NEW_CLASS", session_id=2
     )
     assert store_c1.num_classes == 6 and store_c2.num_classes == 6
-    assert store_c1.version == 7 and store_c2.version == 7
+    assert store_c1.version == 3 and store_c2.version == 3
     assert ev1_s2["eval_acc_base"] >= 78.0 and ev2_s2["eval_acc_base"] >= 78.0
 
     # Verify cross-client zero-day transfer BOTH ways without catastrophic forgetting!
@@ -422,3 +439,301 @@ def test_sequential_fcil_4_to_5_bruteforce_then_6_slowloris_on_client2():
     ov = def_c2.quarantine_recent_as_ood(count=1)
     assert ov["moved_count"] == 1
     assert len(def_c2.pending_ood) == before_pend + 1
+
+
+def test_sample_id_frozen_snapshot_preserves_mid_session_samples_and_rollback():
+    """Verify Safety Constraint #2:
+    - Freezing session snapshot fixes exact sample IDs for R1..R3.
+    - Mid-session approved samples get fresh IDs and remain untrained after R3/3 commits.
+    - Rollback on error/timeout leaves ALL frozen samples untrained.
+    """
+    buf = ExperienceReplayBuffer(CLIENT_1_GRAPHS_PATH)
+    pkts = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=7000.0)
+    base_g, _ = build_live_graph_from_packets(pkts, domain="smart_home", seed=701)
+
+    for _ in range(5):
+        buf.add_confirmed_graph(base_g, class_id=4, class_name="SlowHTTP_Flood", tag="class:SlowHTTP_Flood")
+    assert buf.get_counts()["untrained_new_count"] == 5
+
+    # Freeze session #1 -> add 2 brand-new samples mid-session
+    snap1 = buf.freeze_session_snapshot(session_id=1)
+    assert len(snap1.frozen_sample_ids) == 5
+    for _ in range(2):
+        buf.add_confirmed_graph(base_g, class_id=4, class_name="SlowHTTP_Flood", tag="class:SlowHTTP_Flood")
+    assert buf.get_counts()["untrained_new_count"] == 7
+
+    # Training batch for session #1 MUST still use the frozen 5 unique samples!
+    _, raw_new_cnt, _, _, class_counts = buf.build_training_batch(session_id=1, seed=42)
+    assert raw_new_cnt == 5
+    assert class_counts[4] == 18  # Capped at 18 samples/class
+
+    # Rollback session #1 -> ALL 7 samples stay untrained!
+    preserved = buf.rollback_session_snapshot(session_id=1)
+    assert preserved == 5
+    assert buf.get_counts()["untrained_new_count"] == 7
+
+    # Start session #2 with those 7 samples, add 2 more mid-session, then commit session #2
+    snap2 = buf.freeze_session_snapshot(session_id=2)
+    assert len(snap2.frozen_sample_ids) == 7
+    for _ in range(2):
+        buf.add_confirmed_graph(base_g, class_id=4, class_name="SlowHTTP_Flood", tag="class:SlowHTTP_Flood")
+    assert buf.get_counts()["untrained_new_count"] == 9
+
+    marked = buf.commit_session_snapshot(session_id=2)
+    assert marked == 7
+    # ONLY the 2 brand-new mid-session samples remain untrained!
+    assert buf.get_counts()["untrained_new_count"] == 2
+    assert buf.get_counts()["confirmed_buffer_count"] == 9
+
+
+def test_bounded_quota_18_and_unduplicated_ood_prototypes():
+    """Verify Safety Constraint #3:
+    - GAT training batch caps each confirmed class strictly at 18 samples (even when m=5 or m=25).
+    - OOD prototype computation runs STRICTLY on unique original graphs (no cyclic duplicates).
+    """
+    store = ThreadSafeModelStore()
+    buf = ExperienceReplayBuffer(CLIENT_1_GRAPHS_PATH)
+
+    for i in range(5):
+        pkts = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=8000.0 + i)
+        g, _ = build_live_graph_from_packets(pkts, domain="smart_home", seed=800 + i)
+        buf.add_confirmed_graph(g, class_id=4, class_name="SlowHTTP_Flood", tag="class:SlowHTTP_Flood")
+
+    for i in range(25):
+        pkts = generate_kali_attack_packets("brute_force", dst_port=9001, base_ts=8100.0 + i)
+        g, _ = build_live_graph_from_packets(pkts, domain="smart_home", seed=850 + i)
+        buf.add_confirmed_graph(g, class_id=5, class_name="BruteForce", tag="class:BruteForce")
+
+    buf.freeze_session_snapshot(session_id=10)
+    batch_graphs, raw_new, replay_cnt, _, cls_counts = buf.build_training_batch(
+        session_id=10, seed=123
+    )
+    assert raw_new == 30  # 5 + 25 unique original graphs
+    assert cls_counts[4] == 18
+    assert cls_counts[5] == 18
+    assert len(batch_graphs) == replay_cnt + 36  # 2 new classes * 18 == 36 (balanced 1:1 with 36 base!)
+
+    # Prototype buckets MUST contain original unique counts (5 and 25), NEVER oversampled 18!
+    proto_buckets = buf.get_prototype_buckets(session_id=10)
+    assert len(proto_buckets[(4, "class:SlowHTTP_Flood")]) == 5
+    assert len(proto_buckets[(5, "class:BruteForce")]) == 25
+
+    model, _, _, _, _ = store.get_inference_snapshot()
+    bank = compute_prototypes_from_graphs(model, proto_buckets)
+    counts_by_tag = {(e.class_id, e.tag): e.count for e in bank.entries}
+    assert counts_by_tag[(4, "class:SlowHTTP_Flood")] == 5
+    assert counts_by_tag[(5, "class:BruteForce")] == 25
+
+
+def test_confirmed_cluster_hard_cutoff_at_threshold():
+    """Verify Decision #3:
+    - Approving <5 samples enables bounded auto-collect ONLY until threshold=5.
+    - Once threshold=5 is hit, _confirmed_clusters immediately clears and further OOD bursts
+      go into pending_ood instead of piling into replay_buffer.
+    """
+    _, buf, defense, _ = _make_edge_stack("client1", "smart_home", CLIENT_1_GRAPHS_PATH)
+
+    with patch("edge_client.defense_worker.requests.post") as mock_post:
+        mock_post.return_value.ok = True
+        mock_post.return_value.json.return_value = {"accepted": True, "message": "ok"}
+
+        # Burst 0 -> OOD quarantine -> SOC approves 1 sample (<5)
+        pkts0 = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=9000.0)
+        g0, st0 = build_live_graph_from_packets(pkts0, domain="smart_home", seed=900)
+        defense.process_graph(g0, live_stats=st0, source_mode="live_kali")
+        assert len(defense.pending_ood) == 1
+
+        defense.apply_soc_triage(
+            branch_mode="DRIFT_EXISTING_CLASS",
+            target_class_id=2,
+            target_class_name="DoS",
+            variant_tag="variant:Slowloris",
+            trigger_fl_if_ready=True,
+        )
+        assert buf.get_counts()["untrained_new_count"] == 1
+        assert defense.get_active_cluster_label() == "DoS"
+
+        # Send 7 more bursts: bursts 1..4 top up to 5 and trigger FL ONCE; bursts 5..7 MUST go to pending_ood!
+        for i in range(1, 8):
+            pkts = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=9000.0 + i * 2.0)
+            g, st = build_live_graph_from_packets(pkts, domain="smart_home", seed=900 + i)
+            defense.process_graph(g, live_stats=st, source_mode="live_kali")
+
+        assert buf.get_counts()["confirmed_buffer_count"] == 5
+        assert buf.get_counts()["untrained_new_count"] == 5
+        assert defense.get_active_cluster_label() is None
+        assert len(defense.pending_ood) == 3
+        assert mock_post.call_count == 1
+
+
+def test_atomic_hot_reload_prunes_stale_pending_ood_and_syncs_soc():
+    """Verify Safety Constraint #1:
+    - Hot-reload atomically swaps v2 weights + OOD prototypes BEFORE pruning pending_ood.
+    - PyG batched pruning drops stale Slowloris graphs recognized by v2, keeps truly unknown BruteForce.
+    - Emits `pending_ood_pruned` event and Cloud ConnectionManager drops ghost alerts & updates count.
+    """
+    import asyncio
+    from server.ws_manager import ConnectionManager
+
+    cloud_events: list[dict] = []
+    store_c1, buf_c1, def_c1, fl_c1 = _make_edge_stack("client1", "smart_home", CLIENT_1_GRAPHS_PATH)
+    store_c2, buf_c2, def_c2, fl_c2 = _make_edge_stack("client2", "smart_factory", CLIENT_2_GRAPHS_PATH)
+    def_c1._on_cloud_event = cloud_events.append
+
+    # Train Class 4 = SlowHTTP_Flood on Client 1
+    for i in range(5):
+        pkts = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=9500.0 + i * 2.0)
+        g, st = build_live_graph_from_packets(pkts, domain="smart_home", seed=950 + i)
+        def_c1.process_graph(g, live_stats=st, source_mode="live_kali")
+
+    reg = GlobalSchemaRegistry()
+    cid4, _, sch4 = reg.register_new_class("SlowHTTP_Flood")
+    def_c1.apply_soc_triage(
+        branch_mode="FCIL_NEW_CLASS",
+        target_class_id=cid4,
+        target_class_name="SlowHTTP_Flood",
+        trigger_fl_if_ready=False,
+        class_names=sch4.class_names,
+        schema_version=sch4.schema_version,
+    )
+    assert len(def_c1.pending_ood) == 0
+
+    # Simulate stale Slowloris bursts + 1 genuinely unseen BruteForce arriving under v1 BEFORE v2 finishes!
+    stale_slow_ids = []
+    for i in range(2):
+        pkts = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=9600.0 + i * 2.0)
+        g, st = build_live_graph_from_packets(pkts, domain="smart_home", seed=960 + i)
+        rec = def_c1.process_graph(g, live_stats=st, source_mode="live_kali")
+        stale_slow_ids.append(rec["event_id"])
+
+    pkts_bf = generate_kali_attack_packets("brute_force", dst_port=9001, base_ts=9700.0)
+    g_bf, st_bf = build_live_graph_from_packets(pkts_bf, domain="smart_home", seed=970)
+    rec_bf = def_c1.process_graph(g_bf, live_stats=st_bf, source_mode="live_kali")
+    assert len(def_c1.pending_ood) == 3
+
+    # Run 3-round FL session -> R3/3 atomically hot-reloads v2 + prototypes -> auto-prunes pending_ood!
+    gate = AutoEventGate(schema_registry=reg, cooldown_sec=0.1)
+    strategy = DynamicFedAvgStrategy(control_gate=gate, min_clients=2)
+    _run_multi_round_fl_session(
+        strategy, fl_c1, fl_c2, num_rounds=3, local_epochs=4, branch_mode="FCIL_NEW_CLASS", session_id=1
+    )
+
+    assert store_c1.version == 2
+    # Stale Slowloris entries MUST be pruned, while truly unknown BruteForce MUST remain!
+    remaining_ids = [item[0] for item in def_c1.pending_ood]
+    for sid in stale_slow_ids:
+        assert sid not in remaining_ids, f"Stale Slowloris {sid} was NOT pruned after v2 hot-reload!"
+    assert rec_bf["event_id"] in remaining_ids, "Truly unknown BruteForce was erroneously pruned!"
+    assert len(def_c1.pending_ood) == 1
+
+    # Verify `pending_ood_pruned` event was emitted to Cloud SOC and ws_manager clears ghost alerts
+    pruned_evts = [e for e in cloud_events if e.get("event_type") == "pending_ood_pruned"]
+    assert len(pruned_evts) == 1
+    assert set(pruned_evts[0]["pruned_event_ids"]) == set(stale_slow_ids)
+    assert pruned_evts[0]["remaining_pending_ood_count"] == 1
+
+    async def _verify_ws_manager():
+        mgr = ConnectionManager()
+        await mgr.record_and_broadcast_edge_event(
+            {"event_type": "client_status", "client_id": "client1", "pending_ood_count": 3}
+        )
+        for evt in cloud_events:
+            if evt.get("event_type") == "xai_alert":
+                await mgr.record_and_broadcast_edge_event(evt)
+        await mgr.record_and_broadcast_edge_event(pruned_evts[0])
+        assert mgr.client_states["client1"]["pending_ood_count"] == 1
+        alert_ids = {a["event_id"] for a in mgr.recent_alerts}
+        for sid in stale_slow_ids:
+            assert sid not in alert_ids
+        assert rec_bf["event_id"] in alert_ids
+
+    asyncio.run(_verify_ws_manager())
+
+
+def test_heartbeat_fallback_sync_reconciles_missed_v2():
+    """Verify Safety Constraint #5:
+    A client that missed R3/3 EvaluateIns (still at v1 while Server is at v2) catches up cleanly
+    via check_and_sync_if_behind() / sync_with_server(), commits local snapshot, and prunes pending_ood.
+    """
+    from edge_client.main import EdgeClientRuntime
+
+    reg = GlobalSchemaRegistry()
+    cid4, _, sch4 = reg.register_new_class("SlowHTTP_Flood")
+    gate = AutoEventGate(schema_registry=reg, cooldown_sec=15.0)
+    strategy = DynamicFedAvgStrategy(control_gate=gate, min_clients=2)
+
+    # Train v2 via 2 mock stacks so strategy holds a real published v2 + Class 4 prototypes
+    _, _, def_c1, fl_c1 = _make_edge_stack("client1", "smart_home", CLIENT_1_GRAPHS_PATH)
+    _, _, _, fl_c2 = _make_edge_stack("client2", "smart_factory", CLIENT_2_GRAPHS_PATH)
+    for i in range(5):
+        pkts = generate_kali_attack_packets("slowloris", dst_port=9001, base_ts=9800.0 + i)
+        g, st = build_live_graph_from_packets(pkts, domain="smart_home", seed=980 + i)
+        def_c1.process_graph(g, live_stats=st, source_mode="live_kali")
+    def_c1.apply_soc_triage(
+        branch_mode="FCIL_NEW_CLASS",
+        target_class_id=cid4,
+        target_class_name="SlowHTTP_Flood",
+        trigger_fl_if_ready=False,
+        class_names=sch4.class_names,
+        schema_version=sch4.schema_version,
+    )
+    _run_multi_round_fl_session(
+        strategy, fl_c1, fl_c2, num_rounds=3, local_epochs=4, branch_mode="FCIL_NEW_CLASS", session_id=1
+    )
+    assert gate.model_version == 2
+    sync_bundle = strategy.get_sync_bundle()
+
+    # Build a lagging client runtime still stuck at v1 with 1 stale Slowloris in pending_ood
+    rt = EdgeClientRuntime(
+        client_id="client_lag",
+        domain="smart_factory",
+        ui_port=18099,
+        target_port=19099,
+        graphs_path=CLIENT_2_GRAPHS_PATH,
+        server_http_url="http://127.0.0.1:59999",
+        server_ws_url="ws://127.0.0.1:59999",
+        server_grpc_addr="127.0.0.1:59998",
+        enable_capture=False,
+        enable_fl=False,
+    )
+    pkts_sl = generate_kali_attack_packets("slowloris", dst_port=19099, base_ts=9900.0)
+    g_sl, st_sl = build_live_graph_from_packets(pkts_sl, domain="smart_factory", seed=991)
+    rt.defense_worker.process_graph(g_sl, live_stats=st_sl, source_mode="live_kali")
+    assert rt.model_store.version == 1
+    assert len(rt.defense_worker.pending_ood) == 1
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.ok = True
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, timeout=2.0):
+        if url.endswith("/api/health"):
+            return _FakeResp(
+                {
+                    "status": "ok",
+                    "model_version": gate.model_version,
+                    "schema_version": reg.schema_version,
+                    "fl_state": gate.state,
+                }
+            )
+        if url.endswith("/api/model/sync"):
+            return _FakeResp(sync_bundle)
+        raise AssertionError(f"Unexpected GET {url}")
+
+    def _fake_post(url, json=None, timeout=3.0):
+        return _FakeResp({"status": "merged", "global_prototypes": []})
+
+    with patch("edge_client.main.requests.get", side_effect=_fake_get), patch(
+        "edge_client.main.requests.post", side_effect=_fake_post
+    ):
+        res = rt.check_and_sync_if_behind()
+
+    assert res["synced"] is True
+    assert rt.model_store.version == 2
+    assert rt.model_store.num_classes == 5
+    # Stale Slowloris in pending_ood MUST have been pruned immediately after fallback sync!
+    assert len(rt.defense_worker.pending_ood) == 0
