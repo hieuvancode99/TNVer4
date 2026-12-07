@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fed-gat-edge-client1
+  labels:
+    app: fed-gat-edge-client1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fed-gat-edge-client1
+  template:
+    metadata:
+      labels:
+        app: fed-gat-edge-client1
+    spec:
+      containers:
+        - name: edge-client-1
+          image: fed-gat-edge-client:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: ["NET_RAW", "NET_ADMIN"]
+          ports:
+            - containerPort: 8001
+            - containerPort: 9001
+          env:
+            - name: CLIENT_ID
+              value: "client1"
+            - name: DOMAIN_NAME
+              value: "smart_home"
+            - name: CLIENT_UI_PORT
+              value: "8001"
+            - name: TARGET_PORT
+              value: "9001"
+            - name: CLIENT_GRAPHS_PATH
+              value: "/app/client_1_graphs.pt"
+            - name: SERVER_HTTP_URL
+              value: "http://fed-gat-cloud-server:8000"
+            - name: SERVER_WS_URL
+              value: "ws://fed-gat-cloud-server:8000"
+            - name: SERVER_GRPC_ADDR
+              value: "fed-gat-cloud-server:8080"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fed-gat-edge-client2
+  labels:
+    app: fed-gat-edge-client2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fed-gat-edge-client2
+  template:
+    metadata:
+      labels:
+        app: fed-gat-edge-client2
+    spec:
+      containers:
+        - name: edge-client-2
+          image: fed-gat-edge-client:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: ["NET_RAW", "NET_ADMIN"]
+          ports:
+            - containerPort: 8002
+            - containerPort: 9002
+          env:
+            - name: CLIENT_ID
+              value: "client2"
+            - name: DOMAIN_NAME
+              value: "smart_factory"
+            - name: CLIENT_UI_PORT
+              value: "8002"
+            - name: TARGET_PORT
+              value: "9002"
+            - name: CLIENT_GRAPHS_PATH
+              value: "/app/client_2_graphs.pt"
+            - name: SERVER_HTTP_URL
+              value: "http://fed-gat-cloud-server:8000"
+            - name: SERVER_WS_URL
+              value: "ws://fed-gat-cloud-server:8000"
+            - name: SERVER_GRPC_ADDR
+              value: "fed-gat-cloud-server:8080"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fed-gat-edge-clients
+spec:
+  type: NodePort
+  selector:
+    app: fed-gat-edge-client1
+  ports:
+    - name: ui-c1
+      port: 8001
+      targetPort: 8001
+      nodePort: 30081
+    - name: target-c1
+      port: 9001
+      targetPort: 9001
+      nodePort: 30901

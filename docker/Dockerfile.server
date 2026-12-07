@@ -1,0 +1,27 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
+    torch torchvision torchaudio && \
+    pip install --no-cache-dir -r /app/requirements.txt
+
+COPY fed_gat_global_model_4cls.pth /app/
+COPY shared/ /app/shared/
+COPY server/ /app/server/
+
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    SERVER_HOST=0.0.0.0 \
+    SERVER_HTTP_PORT=8000 \
+    SERVER_GRPC_PORT=8080 \
+    FL_MIN_CLIENTS=2
+
+EXPOSE 8000 8080
+
+CMD ["python", "-m", "server.app"]

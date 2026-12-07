@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Edge Client Monitor — Federated BotnetGAT</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://unpkg.com/cytoscape@3.28.1/dist/cytoscape.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>
+        <span id="client-title">Edge Client</span>
+        <span id="domain-badge" class="badge cyan">domain</span>
+      </h1>
+      <div class="sub">Dual-Mode Edge Defense (Luồng 1: Capture + GAT + Prototype OOD + Local XAI | Luồng 2: Flower FedAvg/FedRS + Replay)</div>
+    </div>
+    <div class="badges">
+      <span id="ws-status" class="badge amber">Connecting...</span>
+      <span id="capture-badge" class="badge purple">Port :9001</span>
+      <span id="model-ver-badge" class="badge green">Model v1 (4 cls)</span>
+      <button onclick="syncWithServer()" style="padding:5px 10px; font-size:0.78rem;">⇅ Sync Server</button>
+      <button class="danger" onclick="resetClientModel()" style="padding:5px 10px; font-size:0.78rem;">↺ Reset (v1)</button>
+      <span class="badge"><a id="server-link" href="http://localhost:8000" target="_blank">Cloud SOC UI (:8000) ↗</a></span>
+    </div>
+  </header>
+
+  <!-- Row 1: Model Version, Isolation Proof, Buffer & Strict Zero-Raw-Data Audit -->
+  <section class="kpi-grid">
+    <div class="kpi" id="kpi-model-card">
+      <div class="label">Mô hình GAT & Schema cục bộ</div>
+      <div class="value" id="kpi-model-ver">v1 (4 Classes Base)</div>
+      <div class="hint" id="kpi-swap-hint">Atomic CoW Hot-Reload sẵn sàng | Prototypes: <strong id="kpi-protos">0</strong></div>
+    </div>
+    <div class="kpi">
+      <div class="label">Cách ly Dữ liệu (Confirmed Local Samples)</div>
+      <div class="value" id="kpi-confirmed-seen">0 mẫu</div>
+      <div class="hint">Pending OOD Quarantine: <strong id="kpi-pending-ood" style="color:#fbbf24">0</strong> | Raw từ Peer: <strong style="color:#4ade80">0 B</strong></div>
+    </div>
+    <div class="kpi">
+      <div class="label">Giỏ mẫu mới chờ huấn luyện FL</div>
+      <div class="value" id="kpi-buffer">0 / 5 mẫu</div>
+      <div class="progress-bg"><div id="buffer-bar" class="progress-fill" style="width:0%"></div></div>
+      <div class="hint" id="kpi-buffer-hint">Đủ 5 mẫu đã duyệt sẽ tự chạy 3 vòng FL</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Kiểm toán Bảo mật FL (Không lộ dữ liệu)</div>
+      <div class="value" style="color:#4ade80">0 Byte gói tin gửi đi</div>
+      <div class="hint">Chỉ gửi trọng số AI: <strong id="kpi-weights-kb">0 KB</strong> | Bắt tại chỗ: <strong id="kpi-pkts">0 gói</strong></div>
+    </div>
+  </section>
+
+  <!-- Row 2: Kali Capture + Strict HITL Triage (2 Branches) + Live Inference & OOD -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-header">
+        <h2>1. Tấn công Kali & Duyệt OOD tại Biên (Strict HITL — 2 Nhánh)</h2>
+        <span class="badge purple">STRICT_HITL</span>
+      </div>
+      <div style="background:#0a1224; border:1px solid #1e2d4d; border-radius:8px; padding:9px; display:flex; flex-direction:column; gap:7px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; font-size:0.78rem; color:#cbd5e1;">
+          <div>
+            Hàng đợi cách ly OOD cục bộ: <strong id="triage-pending-badge" style="color:#fbbf24">0 mẫu chờ duyệt</strong>
+            <span id="active-cluster-hint" style="margin-left:8px; color:#38bdf8;"></span>
+          </div>
+          <button onclick="quarantineLastAsOOD()" title="Nếu mô hình nhận nhầm tấn công mới vào lớp cũ, bấm để đưa 5 mẫu gần nhất vào hàng đợi OOD" style="padding:3px 8px; font-size:0.72rem; background:#1e293b; border-color:#f59e0b; color:#fde68a;">⚠ Báo nhận nhầm → Đưa vào OOD</button>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+          <select id="edge-existing-class" style="background:#0f172a; color:#e2e8f0; border:1px solid #334155; padding:5px 8px; border-radius:6px;"></select>
+          <button onclick="edgeTriageExisting()">✓ Nhánh A: Gán lớp cũ (Drift)</button>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+          <input id="edge-new-class-name" type="text" value="SlowHTTP_Flood" placeholder="Tên lớp mới (vd: BruteForce)"
+                 style="background:#0f172a; color:#e2e8f0; border:1px solid #334155; padding:5px 8px; border-radius:6px; flex:1; min-width:140px;" />
+          <button class="warn" onclick="edgeTriageNewClass()">+ Nhánh B: Tạo lớp mới (K→K+1)</button>
+        </div>
+      </div>
+      <div>
+        <div style="font-size:0.78rem; color:var(--muted); margin-bottom:4px;">Lệnh tấn công thực tế từ Kali Linux vào cổng đích:</div>
+        <div class="cmd-box" id="kali-cmd-slow">slowhttptest -c 150 -H -i 5 -r 50 -t GET -u http://&lt;WINDOWS_IP&gt;:9001/iot/sensor -x 24 -p 3</div>
+        <div class="cmd-box" id="kali-cmd-syn" style="margin-top:5px;">sudo hping3 -S -p 9001 -i u20000 -d 120 &lt;WINDOWS_IP&gt;</div>
+      </div>
+      <div>
+        <div style="font-size:0.76rem; color:var(--muted); margin-bottom:6px;">Kiểm thử nhanh (Dry-Run Kali) & Phát lại tập UNSW Bot-IoT cục bộ:</div>
+        <div class="btn-row">
+          <button class="danger" onclick="triggerDryRun('slowloris', 5)">Dry-Run Slowloris (5x)</button>
+          <button class="danger" onclick="triggerDryRun('slowloris', 1)">Dry-Run Slowloris (1x)</button>
+          <button class="danger" onclick="triggerDryRun('brute_force', 5)">Dry-Run BruteForce (5x)</button>
+          <button onclick="replayBase(0)">Replay Normal</button>
+          <button onclick="replayBase(2)">Replay DoS</button>
+          <button onclick="replayBase(3)">Replay Recon</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>2. Suy luận BotnetGAT & Cổng OOD (Prototype + Energy)</h2>
+        <span id="pred-badge" class="badge green">Normal (100%)</span>
+      </div>
+      <div id="prob-bars" style="display:flex; flex-direction:column; gap:8px;"></div>
+      <div class="metrics-inline">
+        <div class="metric-pill">Proto Cosine Dist: <strong id="val-proto-dist">0.000</strong></div>
+        <div class="metric-pill">Energy / Entropy: <strong id="val-entropy">0.00 / 0.00</strong></div>
+        <div class="metric-pill">OOD Gate: <strong id="val-ood">In-Distribution</strong></div>
+        <div class="metric-pill">Đồ thị đã xử lý: <strong id="val-graphs">0</strong></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 3: Transparent FL Weight Sync & Local Training Process -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-header">
+        <h2>3. Vòng đời Học Liên Kết Đa Vòng (Luồng 2: Flower gRPC)</h2>
+        <span id="fl-state-badge" class="badge cyan">IDLE</span>
+      </div>
+      <div class="stepper">
+        <div class="step active" data-stage="IDLE">1. IDLE</div>
+        <div class="step" data-stage="RECEIVING_GLOBAL">2. NHẬN W(t)</div>
+        <div class="step" data-stage="LOCAL_TRAINING">3. TRAIN REPLAY</div>
+        <div class="step" data-stage="UPLOADING_WEIGHTS">4. GỬI ΔW+PROTO</div>
+        <div class="step" data-stage="HOT_RELOADED">5. HOT-RELOAD</div>
+      </div>
+      <div>
+        <div style="font-size:0.78rem; color:var(--muted); margin-bottom:4px;">Biểu đồ Local Loss qua các vòng hội tụ (FedAvg + Experience Replay + FedRS):</div>
+        <svg id="loss-chart" viewBox="0 0 460 135" style="width:100%; height:135px; background:#070c18; border:1px solid #1e2d4d; border-radius:8px;"></svg>
+      </div>
+      <div class="log-box" id="fl-log-box">
+        <div class="log-entry" style="color:var(--muted)">Đang chờ phiên huấn luyện FL đa vòng từ Flower Server...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>4. Sơ đồ Giải thích AI (XAI) tại Biên & Gói tin Bắt được</h2>
+        <span id="xai-privacy-badge" class="badge cyan">Hiển thị IP Nội bộ (0 B gửi thô lên Cloud)</span>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:0.75rem; color:#cbd5e1; background:#091122; padding:6px 10px; border-radius:7px; border:1px solid #1e2d4d;">
+        <span><strong style="color:#c084fc">🟣 Trái:</strong> Kẻ tấn công (Điểm XAI cao)</span>
+        <span><strong style="color:#f87171">🔴 Giữa:</strong> Máy đích bị đánh</span>
+        <span><strong style="color:#34d399">🟢 Phải:</strong> Thiết bị IoT bình thường (AI loại trừ)</span>
+      </div>
+      <div id="local-cy" style="height:255px;"></div>
+      <div id="local-xai-summary" style="font-size:0.8rem; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); border-radius:7px; padding:7px 10px;">
+        Chưa có cảnh báo tấn công — Sơ đồ sẽ chỉ rõ IP nào tấn công IP nào và loại trừ các thiết bị IoT bình thường.
+      </div>
+      <div class="metrics-inline">
+        <div class="metric-pill" title="Độ chính xác khi chỉ giữ lại luồng tấn công">Độ tin cậy giải thích (Fidelity+): <strong id="m-fid-p">-</strong></div>
+        <div class="metric-pill" title="Tỷ lệ thiết bị/luồng vô tội đã lọc bỏ">Đã lọc bỏ nhiễu (Sparsity): <strong id="m-spa">-</strong></div>
+        <div class="metric-pill">Thời gian XAI tại Biên: <strong id="m-edge-ms" style="color:#4ade80">-</strong></div>
+        <div class="metric-pill" style="display:none">Fidelity-: <strong id="m-fid-m">-</strong></div>
+      </div>
+      <div class="log-box" id="pkt-log-box" style="max-height:110px;">
+        <div class="log-entry" style="color:var(--muted)">Đang lắng nghe gói tin thực tế từ máy ảo Kali...</div>
+      </div>
+    </div>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

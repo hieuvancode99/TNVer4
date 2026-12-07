@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud SOC & Federated GAT Orchestrator (:8000)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://unpkg.com/cytoscape@3.28.1/dist/cytoscape.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>
+        Cloud SOC & Federated GAT Orchestrator
+        <span id="fl-gate-badge" class="badge cyan">WAITING_FOR_TRIGGER</span>
+      </h1>
+      <div class="sub">Event-Driven Multi-Round FedAvg (n_k/N) + Dynamic FCIL (4 → 5 → K) + FedRS + Prototype OOD + Zero-Raw-Data Graph XAI</div>
+    </div>
+    <div class="toolbar">
+      <span id="ws-badge" class="badge amber">Connecting...</span>
+      <span id="global-ver-badge" class="badge green">Model v1 (4 cls)</span>
+      <button id="btn-auto-fl" class="green-btn" onclick="toggleAutoFL()">Event-FL: ON</button>
+      <button class="primary" onclick="manualTriggerFL()">▶ Run 3-Round FL Session</button>
+      <button onclick="runOfflineBenchmark()">⚡ Offline XAI Benchmark</button>
+      <button class="danger-btn" onclick="resetAllModels()">↺ Reset (Base 4-Cls v1)</button>
+      <span class="badge"><a href="http://localhost:8001" target="_blank">Client 1 (:8001) ↗</a></span>
+      <span class="badge"><a href="http://localhost:8002" target="_blank">Client 2 (:8002) ↗</a></span>
+    </div>
+  </header>
+
+  <!-- KPI Summary -->
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="label">Global Model & Dynamic Schema</div>
+      <div class="value" id="kpi-ver">v1 (4 Classes Base)</div>
+      <div class="hint">Schema v<strong id="kpi-schema-ver">1</strong> | Số vòng FL hoàn tất: <strong id="kpi-rounds">0</strong></div>
+    </div>
+    <div class="kpi">
+      <div class="label">Global Weight Delta (||ΔW||₂)</div>
+      <div class="value" id="kpi-global-delta" style="color:#d8b4fe">0.000</div>
+      <div class="hint">Incremental Head Δ: <strong id="kpi-inc-delta">0.000</strong> | Prototypes: <strong id="kpi-proto-cnt">0</strong></div>
+    </div>
+    <div class="kpi">
+      <div class="label">Strict Zero-Raw-Data Privacy (Live)</div>
+      <div class="value" style="color:#4ade80">0 B Raw Data</div>
+      <div class="hint">Tổng Trọng số gRPC: <strong id="kpi-weight-kb">0 KB</strong> (Live Cloud XAI: OFF)</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Edge XAI Latency (Live) / Offline Baseline</div>
+      <div class="value" id="kpi-latency-save" style="color:#38bdf8">-</div>
+      <div class="hint">Live Edge TB: <strong id="kpi-edge-avg">-</strong> | Offline Baseline: <strong id="kpi-cloud-avg">Chưa chạy</strong></div>
+    </div>
+  </section>
+
+  <!-- NEW Row 0: Global Schema Registry & SOC HITL OOD Triage (Branch A vs Branch B) -->
+  <section class="card" style="margin-bottom:14px;">
+    <div class="card-header">
+      <h2>0. Global Schema Registry & SOC HITL OOD Triage (Nhánh A: 4-Lớp Drift | Nhánh B: Mở rộng động 4 → 5 → K)</h2>
+      <span class="badge purple">Strict HITL — Chống Self-Poisoning & Class ID Collision</span>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;" id="schema-badges"></div>
+    <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px;">
+      <div style="background:#0a1224; border:1px solid #1e2d4d; border-radius:8px; padding:10px;">
+        <div style="font-size:0.82rem; font-weight:700; color:#38bdf8; margin-bottom:6px;">Nhánh A — Gán cụm OOD vào lớp đã có (Concept/Domain Drift FL)</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <select id="triage-client-a" style="background:#0f172a; color:#e2e8f0; border:1px solid #334155; padding:6px 8px; border-radius:6px;">
+            <option value="client1">client1 (smart_home)</option>
+            <option value="client2">client2 (smart_factory)</option>
+          </select>
+          <select id="triage-existing-class" style="background:#0f172a; color:#e2e8f0; border:1px solid #334155; padding:6px 8px; border-radius:6px;"></select>
+          <button class="green-btn" onclick="submitSOCTriageExisting()">✓ Duyệt & Gán Lớp Cũ</button>
+        </div>
+      </div>
+      <div style="background:#0a1224; border:1px solid #2e1f4d; border-radius:8px; padding:10px;">
+        <div style="font-size:0.82rem; font-weight:700; color:#d8b4fe; margin-bottom:6px;">Nhánh B — Đăng ký lớp tấn công mới (Dynamic FCIL: K → K+1)</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <select id="triage-client-b" style="background:#0f172a; color:#e2e8f0; border:1px solid #334155; padding:6px 8px; border-radius:6px;">
+            <option value="client1">client1 (smart_home)</option>
+            <option value="client2">client2 (smart_factory)</option>
+          </select>
+          <input id="triage-new-class-name" type="text" placeholder="vd: SlowHTTP_Flood, BruteForce..." value="SlowHTTP_Flood"
+                 style="background:#0f172a; color:#e2e8f0; border:1px solid #334155; padding:6px 8px; border-radius:6px; min-width:170px;" />
+          <button class="primary" onclick="submitSOCTriageNewClass()">+ Tạo Lớp Mới (K → K+1)</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 1: Federated Clients State + Transparent Weight Aggregation Inspector -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-header">
+        <h2>1. Trạng thái Đồng bộ Edge Clients (Client ↔ Server FL)</h2>
+        <span class="badge purple">gRPC :8080 + Auto-Sync</span>
+      </div>
+      <div class="clients-grid" id="clients-grid">
+        <div class="client-box" id="box-client1">
+          <div class="c-head">
+            <strong>CLIENT 1 — Smart Home</strong>
+            <span class="badge amber">Chờ kết nối</span>
+          </div>
+          <div class="c-meta">
+            <span>Model: <strong>v1</strong></span>
+            <span>FL State: <strong>IDLE</strong></span>
+            <span>Pending OOD: <strong>0</strong></span>
+            <span>Confirmed Buffer: <strong>0 / 5</strong></span>
+          </div>
+        </div>
+        <div class="client-box" id="box-client2">
+          <div class="c-head">
+            <strong>CLIENT 2 — Smart Factory</strong>
+            <span class="badge amber">Chờ kết nối</span>
+          </div>
+          <div class="c-meta">
+            <span>Model: <strong>v1</strong></span>
+            <span>FL State: <strong>IDLE</strong></span>
+            <span>Pending OOD: <strong>0</strong></span>
+            <span>Confirmed Buffer: <strong>0 / 5</strong></span>
+          </div>
+        </div>
+      </div>
+      <div class="log-box" id="fl-timeline-box">
+        <div class="log-entry" style="color:var(--muted)">Flower Server sẵn sàng nhận phiên FL đa vòng (3 rounds/session) sau khi SOC xác nhận OOD...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>2. Kiểm toán FedAvg Chuẩn (n_k / Σn_j) & FedRS Masked Head</h2>
+        <span id="agg-strategy-badge" class="badge cyan">Standard FedAvg + FedRS</span>
+      </div>
+      <div id="layer-deltas" style="display:flex; flex-direction:column; gap:7px;"></div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Session / Round</th>
+              <th>Nhánh</th>
+              <th>Client</th>
+              <th>New / Replay</th>
+              <th>Loss</th>
+              <th>FedAvg (n_k/N)</th>
+              <th>FedRS Inc.</th>
+              <th>||ΔW||₂</th>
+            </tr>
+          </thead>
+          <tbody id="fl-rounds-tbody">
+            <tr><td colspan="8" style="color:var(--muted); text-align:center;">Chưa có vòng huấn luyện FL nào diễn ra</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 2: Multi-Domain XAI Subgraphs (Smart Home vs Smart Factory) -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-header">
+        <h2>3A. Sơ đồ Giải thích XAI (Ẩn danh) — Smart Home (Client 1)</h2>
+        <span id="sh-pred-badge" class="badge green">Chờ cảnh báo</span>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:10px; font-size:0.74rem; color:#cbd5e1; background:#091122; padding:6px 10px; border-radius:7px; border:1px solid #1e2d4d;">
+        <span><strong style="color:#c084fc">🟣 Trái:</strong> Kẻ tấn công (Đã che IP)</span>
+        <span><strong style="color:#f87171">🔴 Giữa:</strong> Gateway bị đánh</span>
+        <span><strong style="color:#34d399">🟢 Phải:</strong> IoT bình thường (AI loại trừ)</span>
+      </div>
+      <div id="cy-smart-home" class="cy-canvas"></div>
+      <div id="sh-xai-summary" style="font-size:0.79rem; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); border-radius:7px; padding:7px 10px;">
+        Chưa có cảnh báo — Khi phát hiện tấn công, sơ đồ sẽ chỉ rõ nguồn tấn công (đã băm ẩn danh IP) và các thiết bị IoT vô tội được lọc bỏ.
+      </div>
+      <div class="metrics-row" id="sh-metrics">
+        <div class="pill">Ẩn danh: <strong style="color:#4ade80">HMAC Zero-IP-Leak</strong></div>
+        <div class="pill">Khoảng cách OOD: <strong id="sh-ood">-</strong></div>
+        <div class="pill">Độ tin cậy XAI (Fid+): <strong id="sh-fidp">-</strong></div>
+        <div class="pill">Lọc nhiễu (Sparsity): <strong id="sh-spa">-</strong></div>
+        <div class="pill">Trễ XAI Biên: <strong id="sh-lat">-</strong></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>3B. Sơ đồ Giải thích XAI (Ẩn danh) — Smart Factory (Client 2)</h2>
+        <span id="sf-pred-badge" class="badge green">Chờ cảnh báo</span>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:10px; font-size:0.74rem; color:#cbd5e1; background:#091122; padding:6px 10px; border-radius:7px; border:1px solid #1e2d4d;">
+        <span><strong style="color:#c084fc">🟣 Trái:</strong> Kẻ tấn công (Đã che IP)</span>
+        <span><strong style="color:#f87171">🔴 Giữa:</strong> Gateway bị đánh</span>
+        <span><strong style="color:#34d399">🟢 Phải:</strong> IoT bình thường (AI loại trừ)</span>
+      </div>
+      <div id="cy-smart-factory" class="cy-canvas"></div>
+      <div id="sf-xai-summary" style="font-size:0.79rem; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); border-radius:7px; padding:7px 10px;">
+        Chưa có cảnh báo — Dùng để kiểm chứng sau khi FL chuyển giao tri thức sang Client 2 (0 mẫu cục bộ).
+      </div>
+      <div class="metrics-row" id="sf-metrics">
+        <div class="pill">Ẩn danh: <strong style="color:#4ade80">HMAC Zero-IP-Leak</strong></div>
+        <div class="pill">Khoảng cách OOD: <strong id="sf-ood">-</strong></div>
+        <div class="pill">Độ tin cậy XAI (Fid+): <strong id="sf-fidp">-</strong></div>
+        <div class="pill">Lọc nhiễu (Sparsity): <strong id="sf-spa">-</strong></div>
+        <div class="pill">Trễ XAI Biên: <strong id="sf-lat">-</strong></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 3: XAI Alerts & OOD Audit Table -->
+  <section class="card">
+    <div class="card-header">
+      <h2>4. Bảng Cảnh báo SOC & Giám sát OOD / XAI (0 B Dữ liệu thô gửi lên Cloud)</h2>
+      <span class="badge green">Strict Zero Raw Upload Verified</span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Thời gian</th>
+            <th>Client / Domain</th>
+            <th>Model</th>
+            <th>Dự đoán / OOD</th>
+            <th>Proto Dist</th>
+            <th>Energy / Ent</th>
+            <th>Fidelity+</th>
+            <th>Fidelity-</th>
+            <th>Sparsity</th>
+            <th>Edge Latency</th>
+            <th>Ẩn danh IP</th>
+          </tr>
+        </thead>
+        <tbody id="alerts-tbody">
+          <tr><td colspan="11" style="color:var(--muted); text-align:center;">Chưa nhận được cảnh báo XAI nào từ Edge Clients</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

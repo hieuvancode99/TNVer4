@@ -1,0 +1,25 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential libpcap-dev tcpdump curl && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
+    torch torchvision torchaudio && \
+    pip install --no-cache-dir -r /app/requirements.txt
+
+COPY fed_gat_global_model_4cls.pth /app/
+COPY client_1_graphs.pt /app/
+COPY client_2_graphs.pt /app/
+COPY shared/ /app/shared/
+COPY edge_client/ /app/edge_client/
+
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1
+
+EXPOSE 8001 8002 9001 9002
+
+CMD ["python", "-m", "edge_client.main"]

@@ -1,0 +1,77 @@
+services:
+  cloud-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    container_name: fed-gat-cloud-server
+    environment:
+      - SERVER_HOST=0.0.0.0
+      - SERVER_HTTP_PORT=8000
+      - SERVER_GRPC_PORT=8080
+      - FL_MIN_CLIENTS=2
+      - AUTO_FL_COOLDOWN_SEC=12.0
+    ports:
+      - "8000:8000"   # Cloud SOC & FL Orchestrator Web UI
+      - "8080:8080"   # Flower gRPC Server
+    networks:
+      - fed-iot-net
+
+  edge-client-1:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.client
+    container_name: fed-gat-edge-smarthome
+    depends_on:
+      - cloud-server
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      - CLIENT_ID=client1
+      - DOMAIN_NAME=smart_home
+      - CLIENT_UI_PORT=8001
+      - TARGET_PORT=9001
+      - CLIENT_GRAPHS_PATH=/app/client_1_graphs.pt
+      - SERVER_HTTP_URL=http://cloud-server:8000
+      - SERVER_WS_URL=ws://cloud-server:8000
+      - SERVER_GRPC_ADDR=cloud-server:8080
+      - AUTO_FL_MODE=FULL_AUTO
+      - AUTO_TRIGGER_THRESHOLD=5
+    ports:
+      - "8001:8001"   # Client 1 (Smart Home) Web UI
+      - "9001:9001/tcp"
+      - "9001:9001/udp"
+    networks:
+      - fed-iot-net
+
+  edge-client-2:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.client
+    container_name: fed-gat-edge-smartfactory
+    depends_on:
+      - cloud-server
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      - CLIENT_ID=client2
+      - DOMAIN_NAME=smart_factory
+      - CLIENT_UI_PORT=8002
+      - TARGET_PORT=9002
+      - CLIENT_GRAPHS_PATH=/app/client_2_graphs.pt
+      - SERVER_HTTP_URL=http://cloud-server:8000
+      - SERVER_WS_URL=ws://cloud-server:8000
+      - SERVER_GRPC_ADDR=cloud-server:8080
+      - AUTO_FL_MODE=FULL_AUTO
+      - AUTO_TRIGGER_THRESHOLD=5
+    ports:
+      - "8002:8002"   # Client 2 (Smart Factory) Web UI
+      - "9002:9002/tcp"
+      - "9002:9002/udp"
+    networks:
+      - fed-iot-net
+
+networks:
+  fed-iot-net:
+    driver: bridge
