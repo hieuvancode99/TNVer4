@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 from collections import OrderedDict
 from pathlib import Path
 from typing import Iterable
@@ -337,3 +339,17 @@ def compute_weight_delta_metrics(
         "layer_deltas": {k: round(float(np.sqrt(v)), 5) for k, v in layer_groups.items()},
         "payload_kb": round(total_bytes / 1024.0, 2),
     }
+
+
+def encode_ndarrays_b64(ndarrays: list[np.ndarray]) -> str:
+    """Serialize numpy parameter arrays into a compact base64 .npz payload for late-joiner sync."""
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **{f"p{i}": a for i, a in enumerate(ndarrays)})
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def decode_ndarrays_b64(payload_b64: str) -> list[np.ndarray]:
+    """Deserialize base64 .npz parameter payload back into numpy arrays."""
+    raw = base64.b64decode(payload_b64.encode("ascii"))
+    with np.load(io.BytesIO(raw)) as data:
+        return [data[f"p{i}"].copy() for i in range(len(data.files))]

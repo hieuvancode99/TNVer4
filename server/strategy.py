@@ -46,6 +46,8 @@ from shared.config import BASE_NUM_CLASSES, DEFAULT_LEARNING_RATE, DEFAULT_LOCAL
 from shared.gat_model import (
     compute_weight_delta_metrics,
     create_botnet_gat,
+    decode_ndarrays_b64,
+    encode_ndarrays_b64,
     expand_ndarrays_head,
     get_model_ndarrays,
     get_state_dict_keys,
@@ -57,19 +59,6 @@ from shared.ood_engine import ClassPrototypeBank
 from shared.schemas import ClientFLContribution, FLWeightUpdateEvent, utc_now_iso
 
 logger = logging.getLogger("flower.strategy")
-
-
-def encode_ndarrays_b64(ndarrays: list[np.ndarray]) -> str:
-    """Serialize numpy parameter arrays into a compact base64 .npz payload for late-joiner sync."""
-    buf = io.BytesIO()
-    np.savez_compressed(buf, **{f"p{i}": a for i, a in enumerate(ndarrays)})
-    return base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-def decode_ndarrays_b64(payload_b64: str) -> list[np.ndarray]:
-    raw = base64.b64decode(payload_b64.encode("ascii"))
-    with np.load(io.BytesIO(raw)) as data:
-        return [data[f"p{i}"].copy() for i in range(len(data.files))]
 
 
 class DynamicFedAvgStrategy(FedAvg):

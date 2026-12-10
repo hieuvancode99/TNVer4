@@ -25,7 +25,7 @@ from edge_client.fl_worker import IoTGATFlowerClient, start_flower_client_loop
 from edge_client.model_store import ThreadSafeModelStore
 from edge_client.replay_buffer import ExperienceReplayBuffer
 from edge_client.traffic_capture import LiveTrafficCapture
-from server.strategy import decode_ndarrays_b64
+from shared.gat_model import decode_ndarrays_b64
 from shared.config import (
     AUTO_TRIGGER_THRESHOLD,
     CLIENT_1_GRAPHS_PATH,
